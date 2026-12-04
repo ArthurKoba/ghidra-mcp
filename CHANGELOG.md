@@ -10,6 +10,8 @@ Complete version history for the Ghidra MCP Server project.
   requiring a separate catalog refresh; verify visibility before using another worker.
 - Save changed headless programs before closing when requested; leave the program
   open and report errors when the save fails.
+- Release loader-owned consumers in headless imports so closed projects can
+  unlock and reopen on a different worker.
 
 ## Briareus direct-upload cleanup
 
