@@ -4,6 +4,13 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Briareus project lifecycle fixes
+
+- Reopen newly created projects after explicit or idle session release without
+  requiring a separate catalog refresh; verify visibility before using another worker.
+- Save changed headless programs before closing when requested; leave the program
+  open and report errors when the save fails.
+
 ## Briareus direct-upload cleanup
 
 - Delete temporary HTTP uploads through the same private uploader, avoiding cross-UID filesystem permission failures.
