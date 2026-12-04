@@ -5,6 +5,7 @@ import com.xebyte.core.ProgramScriptService;
 import com.xebyte.core.Response;
 import com.xebyte.core.SecurityConfig;
 import com.xebyte.core.ThreadingStrategy;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
 import ghidra.framework.model.Project;
@@ -17,11 +18,14 @@ import junit.framework.TestCase;
 import org.mockito.MockedStatic;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -48,6 +52,72 @@ public class ProgramScriptServiceValidationTest extends TestCase {
         Response r = scripts.closeProgram("", true);
         assertTrue(r instanceof Response.Err);
         assertTrue(((Response.Err) r).message().contains("Program name or path is required"));
+    }
+
+    private ProgramProvider closeFixture(Program program, boolean changed, boolean canSave) {
+        ProgramProvider provider = mock(ProgramProvider.class);
+        when(provider.getAllOpenPrograms()).thenReturn(new Program[]{program});
+        when(provider.closeProgram(program)).thenReturn(true);
+        when(program.getName()).thenReturn("fixture.bin");
+        when(program.isChanged()).thenReturn(changed);
+        when(program.canSave()).thenReturn(canSave);
+        return provider;
+    }
+
+    public void testHeadlessCloseSavesBeforeRelease() throws Exception {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, true, true);
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        try (MockedStatic<AutoAnalysisManager> managers = mockStatic(AutoAnalysisManager.class)) {
+            managers.when(() -> AutoAnalysisManager.getAnalysisManager(program))
+                .thenReturn(mock(AutoAnalysisManager.class));
+            assertTrue(svc.closeProgram("fixture.bin", true) instanceof Response.Ok);
+            var order = inOrder(program, provider);
+            order.verify(program).save(any(String.class), any(TaskMonitor.class));
+            order.verify(provider).closeProgram(program);
+        }
+    }
+
+    public void testHeadlessCloseSaveFailureKeepsProgramOpen() throws Exception {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, true, true);
+        doThrow(new IOException("fixture save failure")).when(program)
+            .save(any(String.class), any(TaskMonitor.class));
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        try (MockedStatic<AutoAnalysisManager> managers = mockStatic(AutoAnalysisManager.class)) {
+            managers.when(() -> AutoAnalysisManager.getAnalysisManager(program))
+                .thenReturn(mock(AutoAnalysisManager.class));
+            Response result = svc.closeProgram("fixture.bin", true);
+            assertTrue(result instanceof Response.Err);
+            assertTrue(((Response.Err) result).message().contains("fixture save failure"));
+            verify(provider, never()).closeProgram(program);
+        }
+    }
+
+    public void testHeadlessCloseUnwritableChangedProgramKeepsProgramOpen() {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, true, false);
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        assertTrue(svc.closeProgram("fixture.bin", true) instanceof Response.Err);
+        verify(provider, never()).closeProgram(program);
+    }
+
+    public void testHeadlessCloseExplicitDiscardDoesNotSave() throws Exception {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, true, true);
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        assertTrue(svc.closeProgram("fixture.bin", false) instanceof Response.Ok);
+        verify(program, never()).save(any(String.class), any(TaskMonitor.class));
+        verify(provider).closeProgram(program);
+    }
+
+    public void testHeadlessCloseUnchangedProgramDoesNotSave() throws Exception {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, false, false);
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        assertTrue(svc.closeProgram("fixture.bin", true) instanceof Response.Ok);
+        verify(program, never()).save(any(String.class), any(TaskMonitor.class));
+        verify(provider).closeProgram(program);
     }
 
     public void testSwitchProgramRequiresName() {

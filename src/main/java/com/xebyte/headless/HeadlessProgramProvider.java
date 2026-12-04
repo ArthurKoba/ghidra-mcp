@@ -255,31 +255,35 @@ public class HeadlessProgramProvider implements ProgramProvider {
         try {
             Program program;
             if (normalizedLanguageId.isEmpty()) {
-                LoadResults<Program> results = AutoImporter.importByUsingBestGuess(
-                    file, project, destination.getPathname(), this, log, monitor);
-                if (results == null) {
-                    return ProgramProvider.BinaryImportResult.failure(
-                        "No load spec matched the input; specify an explicit language for raw binaries",
-                        log.toString());
+                // Ghidra 12 loaders own their consumer until close(). Keep
+                // the provider's independent reference only to the primary.
+                try (LoadResults<Program> results = AutoImporter.importByUsingBestGuess(
+                        file, project, destination.getPathname(), new Object(), log, monitor)) {
+                    if (results == null) {
+                        return ProgramProvider.BinaryImportResult.failure(
+                            "No load spec matched the input; specify an explicit language for raw binaries",
+                            log.toString());
+                    }
+                    results.save(monitor);
+                    program = results.getPrimaryDomainObject(this);
                 }
-                results.save(monitor);
-                program = results.getPrimaryDomainObject();
             } else {
                 LanguageService langService = DefaultLanguageService.getLanguageService();
                 Language language = langService.getLanguage(new LanguageID(normalizedLanguageId));
                 CompilerSpec compilerSpec = normalizedCompilerSpecId.isEmpty()
                     ? language.getDefaultCompilerSpec()
                     : language.getCompilerSpecByID(new CompilerSpecID(normalizedCompilerSpecId));
-                Loaded<Program> loaded = AutoImporter.importAsBinary(
-                    file, project, destination.getPathname(), language, compilerSpec,
-                    this, log, monitor);
-                if (loaded == null) {
-                    return ProgramProvider.BinaryImportResult.failure(
-                        "Raw importer returned no result for language '" + normalizedLanguageId + "'",
-                        log.toString());
+                try (Loaded<Program> loaded = AutoImporter.importAsBinary(
+                        file, project, destination.getPathname(), language, compilerSpec,
+                        new Object(), log, monitor)) {
+                    if (loaded == null) {
+                        return ProgramProvider.BinaryImportResult.failure(
+                            "Raw importer returned no result for language '" + normalizedLanguageId + "'",
+                            log.toString());
+                    }
+                    loaded.save(monitor);
+                    program = loaded.getDomainObject(this);
                 }
-                loaded.save(monitor);
-                program = loaded.getDomainObject(this);
             }
 
             if (program == null) {
@@ -325,20 +329,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
             }
 
             MessageLog log = new MessageLog();
-            LoadResults<Program> loadResults = AutoImporter.importByUsingBestGuess(
-                file,
-                project,
-                folder,
-                this,
-                log,
-                monitor
-            );
-
-            if (loadResults != null && project != null) {
-                loadResults.save(monitor);
+            Program program;
+            try (LoadResults<Program> loadResults = AutoImporter.importByUsingBestGuess(
+                    file, project, folder, new Object(), log, monitor)) {
+                if (loadResults != null && project != null) {
+                    loadResults.save(monitor);
+                }
+                program = loadResults != null ? loadResults.getPrimaryDomainObject(this) : null;
             }
-
-            Program program = loadResults != null ? loadResults.getPrimaryDomainObject() : null;
             if (program != null) {
                 registerProgram(program);
                 currentProgram = program;
@@ -401,22 +399,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 : language.getCompilerSpecByID(new CompilerSpecID(normalizedCompilerSpecId));
 
             MessageLog log = new MessageLog();
-            Loaded<Program> loaded = AutoImporter.importAsBinary(
-                file,
-                project,
-                folder,
-                language,
-                compilerSpec,
-                this,
-                log,
-                monitor
-            );
-
-            if (loaded != null && project != null) {
-                loaded.save(monitor);
+            Program program;
+            try (Loaded<Program> loaded = AutoImporter.importAsBinary(
+                    file, project, folder, language, compilerSpec, new Object(), log, monitor)) {
+                if (loaded != null && project != null) {
+                    loaded.save(monitor);
+                }
+                program = loaded != null ? loaded.getDomainObject(this) : null;
             }
-
-            Program program = loaded != null ? loaded.getDomainObject(this) : null;
             if (program != null) {
                 registerProgram(program);
                 currentProgram = program;

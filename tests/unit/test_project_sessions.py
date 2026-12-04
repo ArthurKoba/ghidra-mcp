@@ -28,12 +28,15 @@ def reset_sessions(monkeypatch):
 
 
 @pytest.fixture
-def fake_workers():
+def fake_workers(request):
     state = {
         "http://127.0.0.1:8089": None,
         "http://127.0.0.1:8090": None,
     }
-    by_path = {item["path"]: item["name"] for item in PROJECTS}
+    private_projects = getattr(request, "param", False)
+    owners = {}
+    projects = list(PROJECTS)
+    by_path = {item["path"]: item["name"] for item in projects}
 
     def do_request(
         method,
@@ -45,7 +48,8 @@ def fake_workers():
     ):
         url = connection.active_tcp
         if endpoint == "/list_projects":
-            return json.dumps(PROJECTS), 200
+            visible = [p for p in projects if not private_projects or owners.get(p["path"], url) == url]
+            return json.dumps(visible), 200
         if endpoint == "/get_project_info":
             name = state[url]
             return (
@@ -59,8 +63,18 @@ def fake_workers():
                 ),
                 200,
             )
+        if endpoint == "/create_project":
+            name = json_data["name"]
+            parent = json_data["parentDir"] or "/projects"
+            path = f"{parent}/{name}.gpr"
+            projects.append({"name": name, "path": path})
+            by_path[path] = name
+            owners[path] = url
+            state[url] = name
+            return json.dumps({"data": {"name": name, "project_path": path}}), 200
         if endpoint == "/open_project":
             path = json_data["path"]
+            assert not private_projects or owners.get(path, url) == url
             state[url] = by_path[path]
             return json.dumps({"data": {"success": True, "project": state[url]}}), 200
         if endpoint == "/close_project":
@@ -152,6 +166,51 @@ def test_release_session_frees_worker_for_another_project(fake_workers):
         assert fake_workers[gamma.worker_url] == "gamma"
     finally:
         project_sessions.release_lease(gamma)
+
+
+@pytest.mark.parametrize("idle_release", [False, True])
+def test_created_project_can_reopen_without_catalog_list(fake_workers, idle_release):
+    created = project_sessions.create_project("new-firmware")
+    project_id = created["project_id"]
+    if idle_release:
+        assert project_id in project_sessions.release_idle_sessions(now=time.time() + 86400)
+    else:
+        assert project_sessions.release_project_session(project_id)["released"]
+
+    reopened = project_sessions.ensure_session(project_id)
+    assert reopened["project_id"] == project_id
+    assert reopened["path"] == "/projects/new-firmware.gpr"
+    assert list(fake_workers.values()).count("new-firmware") == 1
+
+
+def test_created_project_can_reopen_on_another_visible_worker(fake_workers):
+    created = project_sessions.create_project("new-firmware")
+    project_id = created["project_id"]
+    assert project_sessions.release_project_session(project_id)["released"]
+    # Use the original worker for another project without a catalog refresh.
+    alpha_id = project_sessions.project_id_for_path("/projects/alpha.gpr")
+    alpha = project_sessions.checkout(alpha_id)
+    try:
+        reopened = project_sessions.ensure_session(project_id)
+        assert reopened["worker_index"] != created["worker_index"]
+        assert fake_workers[alpha.worker_url] == "alpha"
+        assert list(fake_workers.values()).count("new-firmware") == 1
+    finally:
+        project_sessions.release_lease(alpha)
+
+
+@pytest.mark.parametrize("fake_workers", [True], indirect=True)
+def test_created_project_does_not_open_on_invisible_worker(fake_workers):
+    created = project_sessions.create_project("private-firmware")
+    project_id = created["project_id"]
+    assert project_sessions.release_project_session(project_id)["released"]
+    alpha = project_sessions.checkout(project_sessions.project_id_for_path("/projects/alpha.gpr"))
+    try:
+        with pytest.raises(project_sessions.ProjectPoolExhaustedError):
+            project_sessions.ensure_session(project_id)
+        assert fake_workers[alpha.worker_url] == "alpha"
+    finally:
+        project_sessions.release_lease(alpha)
 
 
 def test_release_refuses_to_close_project_with_in_flight_request(fake_workers):

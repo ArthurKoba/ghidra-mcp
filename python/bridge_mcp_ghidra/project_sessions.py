@@ -458,15 +458,29 @@ def checkout(project_id: str) -> ProjectLease:
             raise ProjectBusyError(f"Worker {slot.url} is disabled or recovering for project {record.project_id}")
         if slot is None:
             eligible_urls = _project_workers.get(record.project_id, frozenset())
-            candidates = [
+            idle_slots = [
                 item
                 for item in _slots.values()
-                if item.url in eligible_urls
-                and item.enabled
-                and item.project_id is None
-                and item.project_name is None
-                and item.error is None
+                if item.enabled and item.project_id is None and item.project_name is None
+                and item.error is None and item.in_flight == 0
             ]
+            candidates = [item for item in idle_slots if item.url in eligible_urls]
+            if not candidates:
+                # A project may have been created since the last catalog scan.
+                # Discover visibility on idle workers without assuming shared storage
+                # or replacing unrelated entries with a scoped catalog.
+                for item in idle_slots:
+                    try:
+                        records = _project_records(_request(
+                            item.url, "GET", "/list_projects",
+                            params={"searchDir": posixpath.dirname(record.path)}, timeout=20,
+                        ))
+                    except ProjectSessionError:
+                        continue
+                    if any(found.path == record.path for found in records):
+                        candidates.append(item)
+                        eligible_urls = eligible_urls | {item.url}
+                _project_workers[record.project_id] = frozenset(eligible_urls)
             if not candidates:
                 raise ProjectPoolExhaustedError(
                     "All Ghidra workers are occupied or unavailable for this project. "
@@ -726,6 +740,7 @@ def create_project(name: str, parent_dir: str = "") -> dict[str, Any]:
             path=posixpath.normpath(path),
         )
         _catalog[record.project_id] = record
+        _project_workers[record.project_id] = frozenset({slot.url})
         slot.project_id = record.project_id
         slot.project_name = record.name
         slot.error = None

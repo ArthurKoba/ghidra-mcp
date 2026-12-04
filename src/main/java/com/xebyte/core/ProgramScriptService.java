@@ -1573,16 +1573,32 @@ public class ProgramScriptService {
                     (e.getMessage() != null ? e.getMessage() : e.toString()));
         }
 
-        if (closedCount.get() == 0) {
-            for (Program program : programProvider.getAllOpenPrograms()) {
-                if (programMatches(program, search) && programProvider.closeProgram(program)) {
-                    closedCount.incrementAndGet();
-                }
-            }
-        }
-
         if (error.get() != null) {
             return Response.err("Failed to close program: " + error.get());
+        }
+
+        if (closedCount.get() == 0) {
+            try {
+                for (Program program : programProvider.getAllOpenPrograms()) {
+                    if (!programMatches(program, search)) {
+                        continue;
+                    }
+                    if (save && program.isChanged()) {
+                        if (!program.canSave()) {
+                            throw new IOException("Cannot save changed program before close: " + program.getName());
+                        }
+                        program.flushEvents();
+                        saveWithRetry(program, () -> program.save(
+                            "Save changes before closing program", ghidra.util.task.TaskMonitor.DUMMY));
+                    }
+                    if (programProvider.closeProgram(program)) {
+                        closedCount.incrementAndGet();
+                    }
+                }
+            } catch (Exception e) {
+                return Response.err("Failed to close program: " +
+                    (e.getMessage() != null ? e.getMessage() : e.toString()));
+            }
         }
 
         boolean releasedCache = false;
