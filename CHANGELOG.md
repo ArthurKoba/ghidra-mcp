@@ -4,6 +4,10 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Briareus native Analyzer-G deployment
+
+- Remove the deployed Python MCP bridge from the Briareus-specific Compose entrypoint. The external Java engine and its existing volumes remain unchanged; Rust Analyzer-G owns routing.
+
 ## Briareus direct-upload cleanup
 
 - Delete temporary HTTP uploads through the same private uploader, avoiding cross-UID filesystem permission failures.
