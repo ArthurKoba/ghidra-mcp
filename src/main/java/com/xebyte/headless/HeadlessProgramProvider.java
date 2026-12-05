@@ -48,6 +48,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 
 /**
  * Headless mode implementation of ProgramProvider.
@@ -57,7 +63,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class HeadlessProgramProvider implements ProgramProvider {
 
-    private final Map<String, Program> openPrograms = new ConcurrentHashMap<>();
+    private final Set<Program> openPrograms = ConcurrentHashMap.newKeySet();
     private volatile Program currentProgram;
     private final TaskMonitor monitor;
     private Project project;
@@ -92,28 +98,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
 
         String searchName = name.trim();
-
-        // Try exact name match first
-        Program exact = openPrograms.get(searchName);
-        if (exact != null) {
-            return exact;
-        }
-
-        // Try case-insensitive match
-        for (Map.Entry<String, Program> entry : openPrograms.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(searchName)) {
-                return entry.getValue();
-            }
-        }
-
-        // Try partial match
-        for (Map.Entry<String, Program> entry : openPrograms.entrySet()) {
-            if (entry.getKey().toLowerCase().contains(searchName.toLowerCase())) {
-                return entry.getValue();
-            }
-        }
-
-        return null;
+        if (searchName.startsWith("/")) return exactOpenProgram(searchName);
+        List<Program> exact = openPrograms.stream().filter(p -> p.getName().equals(searchName)).toList();
+        if (!exact.isEmpty()) return exact.size() == 1 ? exact.get(0) : null;
+        exact = openPrograms.stream().filter(p -> p.getName().equalsIgnoreCase(searchName)).toList();
+        if (!exact.isEmpty()) return exact.size() == 1 ? exact.get(0) : null;
+        List<Program> partial = openPrograms.stream().filter(p ->
+                p.getName().toLowerCase(java.util.Locale.ROOT).contains(searchName.toLowerCase(java.util.Locale.ROOT))).toList();
+        return partial.size() == 1 ? partial.get(0) : null;
     }
 
     /**
@@ -142,21 +134,16 @@ public class HeadlessProgramProvider implements ProgramProvider {
         if (name == null || name.isEmpty()) {
             return null;
         }
-        Program exact = openPrograms.get(name);
-        if (exact != null) {
-            return exact;
-        }
-        for (Map.Entry<String, Program> entry : openPrograms.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(name)) {
-                return entry.getValue();
-            }
-        }
-        return null;
+        List<Program> matches = openPrograms.stream().filter(p ->
+            name.startsWith("/") ? p.getDomainFile() != null
+                && name.equals(p.getDomainFile().getPathname())
+                : p.getName().equalsIgnoreCase(name)).toList();
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     @Override
     public Program[] getAllOpenPrograms() {
-        return openPrograms.values().toArray(new Program[0]);
+        return openPrograms.toArray(new Program[0]);
     }
 
     @Override
@@ -168,36 +155,10 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
     }
 
-    /**
-     * Track a newly-opened Program in {@link #openPrograms}, releasing any
-     * prior different instance held under the same name.
-     * <p>
-     * {@code Program.getName()} is just the leaf filename (e.g.
-     * {@code D2Client.dll}), so importing two versions of the same binary —
-     * or the same filename from two folders — would otherwise overwrite the
-     * earlier map entry without {@code release()}ing it. The orphaned
-     * Program's DomainObject consumer reference and DB buffers then stay
-     * live for the JVM's lifetime, invisibly accumulating toward the
-     * ~5-open-program crash ceiling.
-     */
+    /** Track each actual owned Program; equal leaf names in different
+     * folders must never displace or release another live program. */
     private void registerProgram(Program program) {
-        String name = program.getName();
-        Program prior = openPrograms.put(name, program);
-        if (prior != null && prior != program) {
-            Msg.warn(this, "Program name collision on '" + name
-                + "' — releasing previously-tracked instance to avoid a leak. "
-                + "Consider closing the earlier program explicitly before "
-                + "loading another with the same filename.");
-            try {
-                prior.release(this);
-            } catch (Exception e) {
-                Msg.warn(this, "Error releasing displaced program '" + name
-                    + "': " + e.getMessage());
-            }
-            if (currentProgram == prior) {
-                currentProgram = program;
-            }
-        }
+        openPrograms.add(program);
     }
 
     /**
@@ -234,21 +195,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
         String normalizedLanguageId = languageId == null ? "" : languageId.trim();
         String normalizedCompilerSpecId = compilerSpecId == null ? "" : compilerSpecId.trim();
 
-        Program existing = openExistingByName(file.getName(), destination.getPathname());
-        if (existing != null) {
-            if (!normalizedLanguageId.isEmpty()) {
-                String existingLanguage = existing.getLanguageID() == null
-                    ? "" : existing.getLanguageID().getIdAsString();
-                if (!normalizedLanguageId.equals(existingLanguage)) {
-                    return ProgramProvider.BinaryImportResult.failure(
-                        "Program already exists at " + existing.getDomainFile().getPathname()
-                            + " with language '" + existingLanguage
-                            + "', requested '" + normalizedLanguageId
-                            + "'. Import into a different project folder or remove the conflicting copy.",
-                        null);
-                }
-            }
-            return ProgramProvider.BinaryImportResult.success(existing);
+        try {
+            Program existing = openExistingForImport(file, destination.getPathname(),
+                    normalizedLanguageId, normalizedCompilerSpecId);
+            if (existing != null) return ProgramProvider.BinaryImportResult.success(existing);
+        } catch (Exception e) {
+            return ProgramProvider.BinaryImportResult.failure("Existing program validation failed: " + e.getMessage(), null);
         }
 
         MessageLog log = new MessageLog();
@@ -320,7 +272,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
         String folder = normalizeProjectFolder(projectFolder);
         try {
             if (project != null) {
-                Program existing = openExistingByName(file.getName(), folder);
+                Program existing = openExistingForImport(file, folder, "", "");
                 if (existing != null) {
                     Msg.info(this, "Reopened existing program from project: "
                         + existing.getName() + " (" + file.getAbsolutePath() + ")");
@@ -384,7 +336,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
 
         try {
             if (project != null) {
-                Program existing = openExistingByName(file.getName(), folder);
+                Program existing = openExistingForImport(file, folder, normalizedLanguageId, normalizedCompilerSpecId);
                 if (existing != null) {
                     Msg.info(this, "Reopened existing raw binary from project: "
                         + existing.getName() + " (" + file.getAbsolutePath() + ")");
@@ -441,43 +393,43 @@ public class HeadlessProgramProvider implements ProgramProvider {
         return folder;
     }
 
-    /**
-     * Look up a program already imported into the open project by file name and
-     * return an opened {@link Program} backed by its {@link DomainFile}.
-     *
-     * <p>Used by {@link #loadProgramFromFile(File)} and
-     * {@link #loadProgramFromFileWithLanguage(File, String, String)} to make
-     * repeated load calls idempotent — re-importing under the same name would
-     * otherwise throw {@code DuplicateNameException}.
-     *
-     * @param name DomainFile name (typically {@code file.getName()})
-     * @return the opened Program if an entry exists in the project tree, or
-     *         {@code null} when no project is open or no match is found
-     */
-    private Program openExistingByName(String name, String projectFolder) {
-        if (project == null || name == null || name.isEmpty()) return null;
+    /** Idempotence is based on exact project path AND input content, never
+     * solely a leaf filename. A conflicting file is a definite rejection. */
+    private Program openExistingForImport(File file, String projectFolder,
+            String language, String compiler) throws Exception {
+        if (project == null) return null;
         String folder = normalizeProjectFolder(projectFolder);
-        String expectedPath = "/".equals(folder) ? "/" + name : folder + "/" + name;
+        String path = "/".equals(folder) ? "/" + file.getName() : folder + "/" + file.getName();
+        DomainFile domain = project.getProjectData().getFile(path);
+        if (domain == null) return null;
+        Program cached = exactOpenProgram(path);
+        Object consumer = new Object();
+        ghidra.framework.model.DomainObject object = null;
         try {
-            Program cached = openPrograms.get(name);
-            if (cached != null && cached.getDomainFile() != null
-                    && expectedPath.equals(cached.getDomainFile().getPathname())) {
-                return cached;
+            Program program = cached;
+            if (program == null) {
+                object = domain.getDomainObject(consumer, true, false, monitor);
+                if (!(object instanceof Program loaded)) throw new IOException("Destination is not a Program");
+                program = loaded;
             }
-
-            ProjectData pd = project.getProjectData();
-            DomainFile df = pd.getFile(expectedPath);
-            if (df == null) return null;
-
-            Program program = (Program) df.getDomainObject(this, true, false, monitor);
-            if (program != null) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (var input = new DigestInputStream(Files.newInputStream(file.toPath()), digest)) {
+                input.transferTo(java.io.OutputStream.nullOutputStream());
+            }
+            String sha = HexFormat.of().formatHex(digest.digest());
+            if (!sha.equalsIgnoreCase(program.getExecutableSHA256())
+                    || (!language.isEmpty() && !language.equals(program.getLanguageID().getIdAsString()))
+                    || (!compiler.isEmpty() && !compiler.equals(program.getCompilerSpec().getCompilerSpecID().getIdAsString()))) {
+                throw new IOException("Destination already exists with different source SHA-256, language or compiler: " + path);
+            }
+            if (cached == null) {
+                program.addConsumer(this);
                 registerProgram(program);
-                currentProgram = program;
             }
+            currentProgram = program;
             return program;
-        } catch (Exception e) {
-            Msg.warn(this, "openExistingByName failed for '" + expectedPath + "': " + e.getMessage());
-            return null;
+        } finally {
+            if (object != null) object.release(consumer);
         }
     }
 
@@ -564,6 +516,8 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
 
         try {
+            Program cached = exactOpenProgram(domainFile.getPathname());
+            if (cached != null) return ProgramLoadResult.success(cached);
             Program program = (Program) domainFile.getDomainObject(this, true, false, monitor);
             if (program == null) {
                 String serverHint = describeServerBinding(projectData);
@@ -719,12 +673,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
             return false;
         }
 
-        openPrograms.remove(program.getName());
+        if (!openPrograms.remove(program)) return false;
 
         if (currentProgram == program) {
             // Switch to another open program, or null if none
             currentProgram = openPrograms.isEmpty() ? null :
-                openPrograms.values().iterator().next();
+                openPrograms.iterator().next();
         }
 
         try {
@@ -739,7 +693,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * Close all open programs.
      */
     public void closeAllPrograms() {
-        for (Program program : openPrograms.values()) {
+        for (Program program : openPrograms) {
             try {
                 program.release(this);
             } catch (Exception e) {
@@ -823,7 +777,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 return out;
             }
             // Only treat a same-named open program as ours if its DomainFile matches.
-            Program candidate = openPrograms.get(file.getName());
+            Program candidate = exactOpenProgram(file.getPathname());
             prog = (candidate != null && file.equals(candidate.getDomainFile())) ? candidate : null;
         }
 
@@ -1312,7 +1266,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             // from setName/delete would leave the file half-renamed depending
             // on Ghidra's locking, so check the open-program bookkeeping first
             // and fail with a clear structured error that mutates nothing.
-            if (existing != null && isProgramOpen(chosenName)) {
+            if (existing != null && isProgramOpen(existing.getPathname())) {
                 return ImportResult.failure("cannot overwrite '"
                     + folder.getPathname() + "/" + chosenName
                     + "': program is currently loaded in memory. "
@@ -1862,8 +1816,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 return false;
             }
             // Close it if currently open
-            String fileName = domainFile.getName();
-            Program openProg = openPrograms.get(fileName);
+            Program openProg = exactOpenProgram(domainFile.getPathname());
             if (openProg != null) {
                 closeProgram(openProg);
             }

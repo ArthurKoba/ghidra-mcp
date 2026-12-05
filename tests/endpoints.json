@@ -1,7 +1,7 @@
 {
   "version": "7.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 261,
+  "total_endpoints": 269,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -125,6 +125,17 @@
         "program"
       ],
       "description": "Trace value propagation through a function (PCode graph, forward/backward)"
+    },
+    {
+      "path": "/analyze_firmware_services",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256",
+        "dry_run"
+      ],
+      "description": "Bounded native decompiler pass for typed static UEFI service calls with exact GUID argument evidence. Persists observations only for complete scans; not runtime proof."
     },
     {
       "path": "/analyze_for_documentation",
@@ -510,6 +521,16 @@
       "category": "headless",
       "params": [],
       "description": "Close the currently open project"
+    },
+    {
+      "path": "/collect_firmware_guid_evidence",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256"
+      ],
+      "description": "Collect bounded defined EFI_GUID observations from an exact open program path. No inference from raw byte coincidences."
     },
     {
       "path": "/compare_programs_documentation",
@@ -1311,6 +1332,39 @@
       "description": "Get field access context"
     },
     {
+      "path": "/get_firmware_guid_relations",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_path",
+        "scope_sha256"
+      ],
+      "description": "Read persisted native GUID candidate relations by scope and target path. Historical evidence is not a verified call or current target validation."
+    },
+    {
+      "path": "/get_firmware_service_dependencies",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_path",
+        "scope_sha256"
+      ],
+      "description": "Read persisted static producer-consumer dependency observations. Historical evidence is not runtime execution or a resolved call."
+    },
+    {
+      "path": "/get_firmware_service_evidence",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256",
+        "evidence_sha256"
+      ],
+      "description": "Read native typed static UEFI service observations for a verified evidence digest; historical evidence is not runtime proof."
+    },
+    {
       "path": "/get_full_call_graph",
       "method": "GET",
       "category": "getter",
@@ -1651,6 +1705,32 @@
         "program"
       ],
       "description": "Inspect memory bytes"
+    },
+    {
+      "path": "/link_firmware_guid_candidates",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "dry_run"
+      ],
+      "description": "Compare two exact open program paths and persist native per-address GUID candidate relations in the source Program database. Never creates CALL XREFs; save and reopen to verify."
+    },
+    {
+      "path": "/link_firmware_service_dependencies",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "source_evidence_sha256",
+        "target_evidence_sha256",
+        "dry_run"
+      ],
+      "description": "Persist scoped static producer-consumer dependency observations from two exact programs and verified native evidence digests. Does not resolve interface call targets."
     },
     {
       "path": "/list_analyzers",
@@ -2128,6 +2208,18 @@
         "program"
       ],
       "description": "Preview or recover missing functions at already decoded direct-call targets. Bounded and overlap-safe; does not infer indirect targets."
+    },
+    {
+      "path": "/recover_evidenced_functions",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "dry_run",
+        "max_candidates",
+        "max_passes",
+        "program"
+      ],
+      "description": "Recover decoded entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. No speculative targets or new call edges."
     },
     {
       "path": "/recreate_struct",

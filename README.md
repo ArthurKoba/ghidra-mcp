@@ -22,13 +22,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **261 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **269 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **261 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **269 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -58,7 +58,7 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **261 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **269 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
@@ -629,7 +629,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-261 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+269 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -837,6 +837,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `analyze_control_flow` - Analyze control flow
 - `analyze_data_region` - Analyze data region
 - `analyze_dataflow` - Trace value propagation through a function (PCode graph, forward/backward)
+- `analyze_firmware_services` - Bounded native decompiler pass for typed static UEFI service calls with exact GUID argument evidence
 - `analyze_for_documentation` - Composite RE documentation analysis (decompile + classify + variables + completeness)
 - `analyze_function_complete` - Comprehensive single-call function analysis
 - `analyze_function_completeness` - Analyze documentation completeness
@@ -845,6 +846,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `batch_apply_documentation` - Apply all documentation to a function in one call
 - `can_rename_at_address` - Check if address can be renamed
 - `clear_instruction_flow_override` - Clear flow override
+- `collect_firmware_guid_evidence` - Collect bounded defined EFI_GUID observations from an exact open program path
 - `configure_analyzer` - Configure an analysis plugin
 - `create_function` - Create function at address
 - `create_memory_block` - Create memory block
@@ -859,11 +861,17 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `find_next_undefined_function` - Find next undefined function
 - `get_assembly_context` - Get assembly context
 - `get_field_access_context` - Get field access context
+- `get_firmware_guid_relations` - Read persisted native GUID candidate relations by scope and target path
+- `get_firmware_service_dependencies` - Read persisted static producer-consumer dependency observations
+- `get_firmware_service_evidence` - Read native typed static UEFI service observations for a verified evidence digest; historical evidence is not runtime proof
 - `get_function_pcode` - Dump raw P-code for a function (issue #192)
 - `inspect_memory_content` - Inspect memory bytes
+- `link_firmware_guid_candidates` - Compare two exact open program paths and persist native per-address GUID candidate relations in the source Program database
+- `link_firmware_service_dependencies` - Persist scoped static producer-consumer dependency observations from two exact programs and verified native evidence digests
 - `list_analyzers` - List available analysis plugins
 - `read_memory` - Read raw memory
 - `recover_direct_call_functions` - Preview or recover missing functions at already decoded direct-call targets
+- `recover_evidenced_functions` - Recover decoded entries from native direct calls, unique computed-call references, typed function pointers and registered entry points
 - `run_analysis` - Run auto-analysis on the current program
 - `search_instructions` - Search for instructions by mnemonic and/or operand substring
 - `suggest_field_names` - Suggest field names

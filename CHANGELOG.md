@@ -4,6 +4,14 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Evidence-based recovery and candidate GUID relations (source candidate)
+
+- Add a bounded native recovery pass for decoded direct calls, unique existing computed-call references, typed function-pointer data and registered entry points. Preserve the direct-only API; never create a speculative call XREF.
+- Persist scoped, per-address EFI_GUID candidate matches in the native Program database. Exact program paths, source SHA-256, native file identity, address spaces and RVA identify evidence. Candidate matches are not DEPEX/PPI/Protocol producer-consumer or resolved call evidence.
+- Record constant native stores to typed function-pointer slots as a separate recovery evidence class.
+- Add native import-binding relations and typed static UEFI producer-consumer dependency observations. Verify service signature/argument evidence and native property-map digests; never assert runtime execution or resolved interface call targets.
+- Reject same-path imports with different source hashes or requested ISA/compiler; keep same-named programs in distinct folders independently owned and require an unambiguous selector.
+
 ## Headless engine persistence and analyzer options (source candidate)
 
 - Save changed programs before headless close when requested; preserve the open handle if saving fails.

@@ -4,67 +4,315 @@ import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.FunctionDefinition;
+import ghidra.program.model.data.Pointer;
+import ghidra.program.model.data.TypeDef;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Instruction;
-import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
-import ghidra.util.task.TaskMonitor;
+import ghidra.util.task.TaskMonitorAdapter;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Conservative recovery of already-decoded direct-call targets. Does not
- * guess from arbitrary pointer values, computed calls, padding or gaps.
+ * Bounded recovery of already-decoded entries using native, concrete evidence.
+ * The legacy direct-only contract remains available. The broader pass adds
+ * typed function-pointer data, constant stores to typed slots, unique existing
+ * computed-call references, and registered external entry points. It does not invent an indirect call edge.
  */
 final class DirectCallRecovery {
-    private static final long MAX_SCANNED_INSTRUCTIONS = 1_000_000;
+    private static final long MAX_SCANNED = 1_000_000;
     private static final long MAX_BODY_ADDRESSES = 65_536;
     private static final int MAX_CANDIDATES = 512;
     private static final int MAX_PASSES = 8;
+    private static final int MAX_TYPE_DEPTH = 16;
+    private static final String DIRECT = "decoded_direct_call";
+    private static final String TYPED = "typed_function_pointer";
+    private static final String COMPUTED = "native_computed_call_reference";
+    private static final String ENTRY = "native_external_entry_point";
+    private static final String STORE = "native_typed_pointer_store";
 
-    private record Candidates(Map<Address, Address> targets, long scanned, boolean bounded) {}
+    private record Evidence(Address source, String kind) {}
+
+    private static final class Scan {
+        final Map<Address, Evidence> targets = new TreeMap<>();
+        final Set<Address> examined;
+        final Program program;
+        final int capacity;
+        final long budget;
+        final long deadline;
+        long scanned;
+        long instructions;
+        long dataComponents;
+        boolean bounded;
+
+        Scan(Program program, Set<Address> examined, int capacity, long budget, long deadline) {
+            this.program = program;
+            this.examined = examined;
+            this.capacity = capacity;
+            this.budget = budget;
+            this.deadline = deadline;
+        }
+
+        boolean step() {
+            if (scanned >= budget || System.nanoTime() - deadline >= 0) {
+                bounded = true;
+                return false;
+            }
+            scanned++;
+            return true;
+        }
+
+        void offer(Address target, Address source, String kind) {
+            if (bounded || examined.contains(target) || targets.containsKey(target)
+                    || !eligible(program, target)) return;
+            if (targets.size() >= capacity) {
+                bounded = true;
+                return;
+            }
+            targets.put(target, new Evidence(source, kind));
+        }
+
+        void scanInstructions(boolean extended) {
+            for (Function function : program.getFunctionManager().getFunctions(true)) {
+                if (!step()) return;
+                var instructions = program.getListing().getInstructions(function.getBody(), true);
+                while (instructions.hasNext()) {
+                    if (bounded || !step()) return;
+                    Instruction instruction = instructions.next();
+                    instructionsCount();
+                    if (extended && instruction.getFlowOverride()==FlowOverride.NONE) scanTypedStores(instruction);
+                    if (bounded) return;
+                    if (!instruction.getFlowType().isCall()
+                            || instruction.getFlowOverride() != FlowOverride.NONE) continue;
+                    if (!instruction.getFlowType().isComputed()) {
+                        for (Address target : instruction.getFlows()) {
+                            offer(target, instruction.getAddress(), DIRECT);
+                        }
+                    } else if (extended) {
+                        // Only a unique native call reference, not a guessed
+                        // register value or a data reference to a pointer slot.
+                        Address target = null;
+                        boolean ambiguous = false;
+                        for (Reference ref : program.getReferenceManager().getReferencesFrom(instruction.getAddress())) {
+                            if (!step()) return;
+                            if (!ref.isMemoryReference() || !ref.getReferenceType().isCall()
+                                    || ref.getSource() == SourceType.DEFAULT) continue;
+                            if (target != null && !target.equals(ref.getToAddress())) {
+                                ambiguous = true;
+                                break;
+                            }
+                            target = ref.getToAddress();
+                        }
+                        if (!ambiguous && target != null) offer(target, instruction.getAddress(), COMPUTED);
+                    }
+                }
+            }
+        }
+
+        private void instructionsCount() { instructions++; }
+
+        /** Only a constant value written to a precisely defined native
+         * function-pointer slot. No arbitrary memory or register propagation. */
+        void scanTypedStores(Instruction instruction) {
+            Map<Varnode,Varnode> constants=new HashMap<>();
+            for (PcodeOp op:instruction.getPcode()) {
+                if (!step()) return;
+                if (op.getOpcode()==PcodeOp.STORE && op.getNumInputs()==3
+                        && op.getInput(0).isConstant()
+                        && (int)op.getInput(0).getOffset()==program.getAddressFactory().getDefaultAddressSpace().getSpaceID()) {
+                    Varnode slotValue=constant(op.getInput(1),constants);
+                    Varnode targetValue=constant(op.getInput(2),constants);
+                    Address slot=FirmwareServiceEvidence.constantAddress(program,slotValue);
+                    Address target=FirmwareServiceEvidence.constantAddress(program,targetValue);
+                    if (slot!=null && target!=null && typedSlot(program,slot)) {
+                        offer(target,instruction.getAddress(),STORE);
+                    }
+                }
+                Varnode output=op.getOutput();
+                // Absolute native memory writes may be represented as a
+                // COPY with a RAM output instead of STORE.
+                if (output!=null && output.isAddress()
+                        && output.getAddress().getAddressSpace().equals(program.getAddressFactory().getDefaultAddressSpace())
+                        && output.getSize()==program.getDefaultPointerSize()
+                        && op.getOpcode()==PcodeOp.COPY && op.getNumInputs()==1) {
+                    Address slot=output.getAddress();
+                    Address target=FirmwareServiceEvidence.constantAddress(program,constant(op.getInput(0),constants));
+                    if (target!=null && typedSlot(program,slot)) offer(target,instruction.getAddress(),STORE);
+                }
+                if (output==null || !output.isUnique()) continue;
+                constants.remove(output);
+                if ((op.getOpcode()==PcodeOp.COPY || op.getOpcode()==PcodeOp.CAST) && op.getNumInputs()==1
+                        && output.getSize()==op.getInput(0).getSize()) {
+                    Varnode value=constant(op.getInput(0),constants);
+                    if (value!=null) constants.put(output,value);
+                }
+            }
+        }
+
+        private Varnode constant(Varnode value,Map<Varnode,Varnode> constants) {
+            return value.isConstant()?value:constants.get(value);
+        }
+
+        private boolean typedSlot(Program p,Address slot) {
+            Data data=p.getListing().getDefinedDataContaining(slot);
+            for (int depth=0;data!=null&&depth<MAX_TYPE_DEPTH;depth++) {
+                if (data.getAddress().equals(slot) && data.isDefined()
+                        && unwrap(data.getDataType()) instanceof Pointer pointer
+                        && unwrap(pointer.getDataType()) instanceof FunctionDefinition
+                        && data.getLength()==p.getDefaultPointerSize()) {
+                    var block=p.getMemory().getBlock(slot);
+                    return block!=null && block.isInitialized() && block.isWrite() && !block.isExternalBlock();
+                }
+                if (!data.isArray()&&!data.isStructure()) return false;
+                long offset=slot.subtract(data.getAddress());
+                if (offset<0||offset>Integer.MAX_VALUE) return false;
+                data=data.getComponentContaining((int)offset);
+            }
+            return false;
+        }
+
+
+        void scanTypedData(Data data, int depth) {
+            if (bounded || !step()) return;
+            dataComponents++;
+            if (!data.isDefined()) return;
+            if (depth > MAX_TYPE_DEPTH) {
+                bounded = true;
+                return;
+            }
+            DataType type = unwrap(data.getDataType());
+            if (type instanceof Pointer pointer && unwrap(pointer.getDataType()) instanceof FunctionDefinition
+                    && data.getValue() instanceof Address target) {
+                MemoryBlock sourceBlock = program.getMemory().getBlock(data.getAddress());
+                if (sourceBlock == null || !sourceBlock.isInitialized() || sourceBlock.isExternalBlock()) return;
+                boolean match = false;
+                for (Reference ref : data.getValueReferences()) {
+                    if (!step()) return;
+                    if (ref.isMemoryReference() && ref.getReferenceType().isData()
+                            && ref.getFromAddress().equals(data.getAddress())) {
+                        if (!target.equals(ref.getToAddress())) return;
+                        match = true;
+                    }
+                }
+                if (match) offer(target, data.getAddress(), TYPED);
+                return;
+            }
+            // Union interpretations are ambiguous. Only defined structure
+            // members and array elements with a concrete function type count.
+            if (data.isStructure() || data.isArray()) {
+                for (int i = 0; i < data.getNumComponents() && !bounded; i++) {
+                    if (!step()) return;
+                    Data child = data.getComponent(i);
+                    if (child != null) scanTypedData(child, depth + 1);
+                }
+            }
+        }
+
+        void scanExtended() {
+            var entries = program.getSymbolTable().getExternalEntryPointIterator();
+            while (entries.hasNext() && !bounded) {
+                if (!step()) return;
+                Address target = entries.next();
+                offer(target, target, ENTRY);
+            }
+            var data = program.getListing().getDefinedData(true);
+            while (data.hasNext() && !bounded) scanTypedData(data.next(), 0);
+        }
+    }
+
+    private static DataType unwrap(DataType type) {
+        for (int i = 0; i < MAX_TYPE_DEPTH && type instanceof TypeDef alias; i++) {
+            type = alias.getBaseDataType();
+        }
+        return type;
+    }
 
     static Map<String, Object> run(Program program, boolean dryRun,
                                    int maxCandidates, int maxPasses) throws Exception {
+        return run(program, dryRun, maxCandidates, maxPasses, false);
+    }
+
+    static Map<String, Object> run(Program program, boolean dryRun,
+                                   int maxCandidates, int maxPasses, boolean extended) throws Exception {
         if (maxCandidates < 1 || maxCandidates > MAX_CANDIDATES ||
                 maxPasses < 1 || maxPasses > MAX_PASSES) {
-            throw new IllegalArgumentException("Invalid direct-call recovery bounds");
+            throw new IllegalArgumentException("Invalid function recovery bounds");
         }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         FunctionManager manager = program.getFunctionManager();
         List<Map<String, Object>> results = new ArrayList<>();
+        Set<Address> examined = new HashSet<>();
         long scanned = 0;
+        long instructions = 0;
+        long dataComponents = 0;
         int created = 0;
         int passes = 0;
         boolean bounded = false;
         boolean converged = false;
         for (int pass = 0; pass < maxPasses; pass++) {
             passes++;
-            Candidates candidates = candidates(program, maxCandidates, MAX_SCANNED_INSTRUCTIONS - scanned);
-            scanned += candidates.scanned();
-            bounded |= candidates.bounded();
+            Scan scan = new Scan(program, examined, maxCandidates - examined.size(),
+                    MAX_SCANNED - scanned, deadline);
+            scan.scanInstructions(extended);
+            if (extended && !scan.bounded) scan.scanExtended();
+            scanned += scan.scanned;
+            instructions += scan.instructions;
+            dataComponents += scan.dataComponents;
+            bounded |= scan.bounded;
             int passCreated = 0;
-            for (var entry : candidates.targets().entrySet()) {
-                Address target = entry.getKey();
-                if (manager.getFunctionContaining(target) != null) continue;
-                if (created >= maxCandidates) {
+            for (var entry : scan.targets.entrySet()) {
+                if (System.nanoTime() - deadline >= 0) {
                     bounded = true;
                     break;
                 }
-                AddressSetView body = CreateFunctionCmd.getFunctionBody(TaskMonitor.DUMMY, program, target);
-                String reason = rejectBody(program, target, body);
+                Address target = entry.getKey();
+                Evidence evidence = entry.getValue();
+                examined.add(target);
+                if (manager.getFunctionContaining(target) != null) {
+                    results.add(record(program, target, evidence, "rejected", "target became covered"));
+                    continue;
+                }
+                // Native body traversal is itself cancellable; never accept
+                // a partial body returned after the time budget expires.
+                long bodyDeadline = Math.min(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
+                TaskMonitorAdapter monitor = new TaskMonitorAdapter() {
+                    @Override public boolean isCancelled() {
+                        return super.isCancelled() || System.nanoTime() - bodyDeadline >= 0;
+                    }
+                    @Override public void checkCancelled() throws ghidra.util.exception.CancelledException {
+                        if (isCancelled()) throw new ghidra.util.exception.CancelledException();
+                    }
+                    @Override public void checkCanceled() throws ghidra.util.exception.CancelledException {
+                        checkCancelled();
+                    }
+                };
+                AddressSetView body = CreateFunctionCmd.getFunctionBody(monitor, program, target);
+                String reason = monitor.isCancelled() ? "native body traversal budget exhausted"
+                        : rejectBody(program, target, body);
+                if (monitor.isCancelled()) bounded = true;
                 if (reason != null) {
-                    results.add(record(program, target, entry.getValue(), "rejected", reason));
+                    results.add(record(program, target, evidence, "rejected", reason));
                     continue;
                 }
                 if (dryRun) {
-                    results.add(record(program, target, entry.getValue(), "candidate", "decoded direct call"));
+                    results.add(record(program, target, evidence, "candidate", evidence.kind()));
                 } else {
                     Function function = manager.createFunction(null, target, body, SourceType.ANALYSIS);
                     if (function == null || !function.getEntryPoint().equals(target)) {
@@ -72,44 +320,24 @@ final class DirectCallRecovery {
                     }
                     passCreated++;
                     created++;
-                    results.add(record(program, target, entry.getValue(), "created", "decoded direct call"));
+                    results.add(record(program, target, evidence, "created", evidence.kind()));
                 }
             }
             if (dryRun || passCreated == 0) {
                 converged = !bounded && !dryRun;
                 break;
             }
-            if (bounded || created >= maxCandidates || scanned >= MAX_SCANNED_INSTRUCTIONS || pass + 1 == maxPasses) {
+            if (bounded || examined.size() >= maxCandidates || scanned >= MAX_SCANNED || pass + 1 == maxPasses) {
                 bounded = true;
                 break;
             }
         }
         return JsonHelper.mapOf("success", true, "program", program.getName(),
                 "dry_run", dryRun, "created", created, "passes", passes,
-                "scanned_instructions", scanned, "bounded", bounded,
-                "converged", converged, "evidence_kind", "decoded_direct_call",
+                "scanned_instructions", instructions, "scanned_data_components", dataComponents,
+                "scanned_evidence_items", scanned, "bounded", bounded,
+                "converged", converged, "evidence_kind", extended ? "native_function_evidence" : DIRECT,
                 "results", results);
-    }
-
-    private static Candidates candidates(Program program, int maxCandidates, long budget) {
-        Map<Address, Address> targets = new TreeMap<>();
-        long scanned = 0;
-        for (Function function : program.getFunctionManager().getFunctions(true)) {
-            InstructionIterator instructions = program.getListing().getInstructions(function.getBody(), true);
-            while (instructions.hasNext()) {
-                if (scanned >= budget) return new Candidates(targets, scanned, true);
-                Instruction instruction = instructions.next();
-                scanned++;
-                if (!instruction.getFlowType().isCall() || instruction.getFlowType().isComputed()
-                        || instruction.getFlowOverride() != FlowOverride.NONE) continue;
-                for (Address target : instruction.getFlows()) {
-                    if (!eligible(program, target) || targets.containsKey(target)) continue;
-                    if (targets.size() >= maxCandidates) return new Candidates(targets, scanned, true);
-                    targets.put(target, instruction.getAddress());
-                }
-            }
-        }
-        return new Candidates(targets, scanned, false);
     }
 
     private static boolean eligible(Program program, Address target) {
@@ -131,12 +359,12 @@ final class DirectCallRecovery {
         return null;
     }
 
-    private static Map<String, Object> record(Program program, Address target, Address caller,
+    private static Map<String, Object> record(Program program, Address target, Evidence evidence,
                                                String state, String reason) {
-        Map<String, Object> result = ServiceUtils.addressToJson(target, program);
-        // addressToJson may return an immutable implementation; copy before mutation.
-        result = new java.util.LinkedHashMap<>(result);
-        result.put("caller", caller.toString());
+        Map<String, Object> result = new java.util.LinkedHashMap<>(ServiceUtils.addressToJson(target, program));
+        result.put("source", evidence.source().toString());
+        if (evidence.kind().equals(DIRECT)) result.put("caller", evidence.source().toString());
+        result.put("evidence_kind", evidence.kind());
         result.put("state", state);
         result.put("reason", reason);
         return result;
