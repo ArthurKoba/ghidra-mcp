@@ -36,6 +36,23 @@ RUN unzip -q ghidra.zip && \
     rm ghidra.zip && \
     mv ghidra_* ghidra
 
+# Build the pinned upstream PC firmware extension against this exact Ghidra.
+# Includes its native EFI decompressor, GUID database and EDK II archives.
+RUN set -eux; \
+    FW_COMMIT=2361aa838b1aaf2575edb14d33f6bc84ec37490a; \
+    FW_SHA=66cedc78375c3f252d410bc24efbdbd56a36d12bebe1edcf9f0e3d91ed2246da; \
+    mkdir -p /tmp/ghidra-firmware-utils; \
+    wget -q "https://codeload.github.com/al3xtjames/ghidra-firmware-utils/tar.gz/${FW_COMMIT}" -O /tmp/firmware-utils.tar.gz; \
+    echo "${FW_SHA}  /tmp/firmware-utils.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/firmware-utils.tar.gz -C /tmp/ghidra-firmware-utils --strip-components=1; \
+    cd /tmp/ghidra-firmware-utils; \
+    GHIDRA_INSTALL_DIR=/opt/ghidra ./gradlew --no-daemon buildExtension; \
+    unzip -q dist/*_ghidra-firmware-utils.zip -d /opt/ghidra/Ghidra/Extensions; \
+    test -s /opt/ghidra/Ghidra/Extensions/ghidra-firmware-utils/lib/ghidra-firmware-utils.jar; \
+    test -s /opt/ghidra/Ghidra/Extensions/ghidra-firmware-utils/os/linux_x86_64/libefidecompress.so; \
+    cd /opt; \
+    rm -rf /tmp/ghidra-firmware-utils /tmp/firmware-utils.tar.gz
+
 # Install the project-local Sunplus SPHE audio-DSP language module and compile
 # its SLEIGH source as part of the immutable image. No runtime volume or
 # entrypoint mutation is required.
@@ -162,6 +179,7 @@ RUN mkdir -p /app /data /projects /artifacts/inbox /artifacts/exports /artifacts
 # Copy the built JAR (naming may vary based on version)
 COPY --from=builder /build/target/GhidraMCP-*.jar /app/GhidraMCP.jar
 COPY ghidra_scripts /app/ghidra_scripts
+COPY docker/FirmwareUtilsSmoke.java /app/firmware-smoke/FirmwareUtilsSmoke.java
 COPY tests/fixtures/sunplus_sphe_audio_dsp/srvdsp.bin /app/test-fixtures/srvdsp.bin
 
 # Copy entrypoint script and fix line endings (Windows -> Unix)
@@ -175,6 +193,21 @@ RUN mkdir -p /home/ghidra \
     && chown -R 1000:1000 /app /data /projects /artifacts /home/ghidra /tmp/ghidra-script-cache
 ENV HOME=/home/ghidra
 USER 1000:1000
+
+# Exercise actual headless extension discovery, archives and JNI loading under
+# the runtime UID. The marker is required: analyzeHeadless may exit zero even
+# when an individual script fails. This does not run UEFIHelper on user data.
+RUN set -eux; \
+    SMOKE="$(mktemp -d)"; \
+    trap 'rm -rf -- "$SMOKE"' EXIT; \
+    printf '\303' > "$SMOKE/fixture.bin"; \
+    /opt/ghidra/support/analyzeHeadless "$SMOKE" firmware-utils-smoke \
+      -import "$SMOKE/fixture.bin" -loader BinaryLoader \
+      -processor x86:LE:64:default -cspec gcc -noanalysis \
+      -scriptPath /app/firmware-smoke -postScript FirmwareUtilsSmoke.java \
+      -deleteProject > "$SMOKE/smoke.log" 2>&1 || { cat "$SMOKE/smoke.log"; exit 1; }; \
+    cat "$SMOKE/smoke.log"; \
+    grep -q FIRMWARE_UTILS_SMOKE_PASS "$SMOKE/smoke.log"
 
 # Runtime acceptance: the unprivileged worker user must be able to read the
 # precompiled SLEIGH artifact and instantiate the language through the same

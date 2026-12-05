@@ -67,6 +67,14 @@ for jar in ${GHIDRA_HOME}/Ghidra/Processors/*/lib/*.jar; do
     CLASSPATH="${CLASSPATH}:${jar}"
 done
 
+# The native headless server starts with an explicit classpath, unlike the
+# Ghidra launcher. Include the pinned extension installed by the image build.
+for jar in "${GHIDRA_HOME}"/Ghidra/Extensions/ghidra-firmware-utils/lib/*.jar; do
+    if [ -f "$jar" ]; then
+        CLASSPATH="${CLASSPATH}:${jar}"
+    fi
+done
+
 # Add application lib JARs
 if [ -d "/app/lib" ]; then
     for jar in /app/lib/*.jar; do

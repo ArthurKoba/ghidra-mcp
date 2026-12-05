@@ -738,11 +738,13 @@ public class ProgramScriptService {
         if (group == null || group.isEmpty()) {
             return Response.err("group is required (use list_option_groups to discover group names)");
         }
-        if (!program.getOptionsNames().contains(group)) {
-            return Response.err("No such option group: '" + group + "'. Use list_option_groups to see available groups.");
-        }
-
         try {
+            if (Program.ANALYSIS_PROPERTIES.equals(group)) {
+                AutoAnalysisManager.getAnalysisManager(program);
+            }
+            if (!program.getOptionsNames().contains(group)) {
+                return Response.err("No such option group: '" + group + "'. Use list_option_groups to see available groups.");
+            }
             Options opts = program.getOptions(group);
             List<Map<String, Object>> options = new ArrayList<>();
             for (String name : opts.getOptionNames()) {
@@ -1573,16 +1575,32 @@ public class ProgramScriptService {
                     (e.getMessage() != null ? e.getMessage() : e.toString()));
         }
 
-        if (closedCount.get() == 0) {
-            for (Program program : programProvider.getAllOpenPrograms()) {
-                if (programMatches(program, search) && programProvider.closeProgram(program)) {
-                    closedCount.incrementAndGet();
-                }
-            }
-        }
-
         if (error.get() != null) {
             return Response.err("Failed to close program: " + error.get());
+        }
+
+        if (closedCount.get() == 0) {
+            try {
+                for (Program program : programProvider.getAllOpenPrograms()) {
+                    if (!programMatches(program, search)) {
+                        continue;
+                    }
+                    if (save && program.isChanged()) {
+                        if (!program.canSave()) {
+                            throw new IOException("Cannot save changed program before close: " + program.getName());
+                        }
+                        program.flushEvents();
+                        saveWithRetry(program, () -> program.save(
+                            "Save changes before closing program", ghidra.util.task.TaskMonitor.DUMMY));
+                    }
+                    if (programProvider.closeProgram(program)) {
+                        closedCount.incrementAndGet();
+                    }
+                }
+            } catch (Exception e) {
+                return Response.err("Failed to close program: " +
+                    (e.getMessage() != null ? e.getMessage() : e.toString()));
+            }
         }
 
         boolean releasedCache = false;

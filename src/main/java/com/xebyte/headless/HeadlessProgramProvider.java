@@ -255,31 +255,35 @@ public class HeadlessProgramProvider implements ProgramProvider {
         try {
             Program program;
             if (normalizedLanguageId.isEmpty()) {
-                LoadResults<Program> results = AutoImporter.importByUsingBestGuess(
-                    file, project, destination.getPathname(), this, log, monitor);
-                if (results == null) {
-                    return ProgramProvider.BinaryImportResult.failure(
-                        "No load spec matched the input; specify an explicit language for raw binaries",
-                        log.toString());
+                // Ghidra 12 loaders own their consumer until close(). Keep
+                // the provider's independent reference only to the primary.
+                try (LoadResults<Program> results = AutoImporter.importByUsingBestGuess(
+                        file, project, destination.getPathname(), new Object(), log, monitor)) {
+                    if (results == null) {
+                        return ProgramProvider.BinaryImportResult.failure(
+                            "No load spec matched the input; specify an explicit language for raw binaries",
+                            log.toString());
+                    }
+                    results.save(monitor);
+                    program = results.getPrimaryDomainObject(this);
                 }
-                results.save(monitor);
-                program = results.getPrimaryDomainObject();
             } else {
                 LanguageService langService = DefaultLanguageService.getLanguageService();
                 Language language = langService.getLanguage(new LanguageID(normalizedLanguageId));
                 CompilerSpec compilerSpec = normalizedCompilerSpecId.isEmpty()
                     ? language.getDefaultCompilerSpec()
                     : language.getCompilerSpecByID(new CompilerSpecID(normalizedCompilerSpecId));
-                Loaded<Program> loaded = AutoImporter.importAsBinary(
-                    file, project, destination.getPathname(), language, compilerSpec,
-                    this, log, monitor);
-                if (loaded == null) {
-                    return ProgramProvider.BinaryImportResult.failure(
-                        "Raw importer returned no result for language '" + normalizedLanguageId + "'",
-                        log.toString());
+                try (Loaded<Program> loaded = AutoImporter.importAsBinary(
+                        file, project, destination.getPathname(), language, compilerSpec,
+                        new Object(), log, monitor)) {
+                    if (loaded == null) {
+                        return ProgramProvider.BinaryImportResult.failure(
+                            "Raw importer returned no result for language '" + normalizedLanguageId + "'",
+                            log.toString());
+                    }
+                    loaded.save(monitor);
+                    program = loaded.getDomainObject(this);
                 }
-                loaded.save(monitor);
-                program = loaded.getDomainObject(this);
             }
 
             if (program == null) {
@@ -325,20 +329,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
             }
 
             MessageLog log = new MessageLog();
-            LoadResults<Program> loadResults = AutoImporter.importByUsingBestGuess(
-                file,
-                project,
-                folder,
-                this,
-                log,
-                monitor
-            );
-
-            if (loadResults != null && project != null) {
-                loadResults.save(monitor);
+            Program program;
+            try (LoadResults<Program> loadResults = AutoImporter.importByUsingBestGuess(
+                    file, project, folder, new Object(), log, monitor)) {
+                if (loadResults != null && project != null) {
+                    loadResults.save(monitor);
+                }
+                program = loadResults != null ? loadResults.getPrimaryDomainObject(this) : null;
             }
-
-            Program program = loadResults != null ? loadResults.getPrimaryDomainObject() : null;
             if (program != null) {
                 registerProgram(program);
                 currentProgram = program;
@@ -401,22 +399,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 : language.getCompilerSpecByID(new CompilerSpecID(normalizedCompilerSpecId));
 
             MessageLog log = new MessageLog();
-            Loaded<Program> loaded = AutoImporter.importAsBinary(
-                file,
-                project,
-                folder,
-                language,
-                compilerSpec,
-                this,
-                log,
-                monitor
-            );
-
-            if (loaded != null && project != null) {
-                loaded.save(monitor);
+            Program program;
+            try (Loaded<Program> loaded = AutoImporter.importAsBinary(
+                    file, project, folder, language, compilerSpec, new Object(), log, monitor)) {
+                if (loaded != null && project != null) {
+                    loaded.save(monitor);
+                }
+                program = loaded != null ? loaded.getDomainObject(this) : null;
             }
-
-            Program program = loaded != null ? loaded.getDomainObject(this) : null;
             if (program != null) {
                 registerProgram(program);
                 currentProgram = program;
@@ -1887,32 +1877,6 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     /**
-     * List available analyzers for a program.
-     *
-     * @param program The program to list analyzers for
-     * @return List of AnalyzerInfo objects describing each analyzer
-     */
-    public List<AnalyzerInfo> listAnalyzers(Program program) {
-        List<AnalyzerInfo> result = new ArrayList<>();
-        if (program == null) return result;
-        try {
-            ghidra.framework.options.Options opts = program.getOptions(Program.ANALYSIS_PROPERTIES);
-            List<String> names = opts.getOptionNames();
-            for (String name : names) {
-                try {
-                    boolean enabled = opts.getBoolean(name, false);
-                    result.add(new AnalyzerInfo(name, "", enabled, ""));
-                } catch (Exception ignored) {
-                    // Option exists but is not a boolean (e.g. string option)
-                }
-            }
-        } catch (Exception e) {
-            Msg.error(this, "Error listing analyzers: " + e.getMessage(), e);
-        }
-        return result;
-    }
-
-    /**
      * Enable or disable an analyzer for a program.
      *
      * @param program The program to configure
@@ -1923,8 +1887,9 @@ public class HeadlessProgramProvider implements ProgramProvider {
     public boolean configureAnalyzer(Program program, String analyzerName, Boolean enabled) {
         if (program == null || analyzerName == null) return false;
         try {
+            AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
             ghidra.framework.options.Options opts = program.getOptions(Program.ANALYSIS_PROPERTIES);
-            if (!opts.contains(analyzerName)) {
+            if (manager.getAnalyzer(analyzerName) == null || !opts.isRegistered(analyzerName)) {
                 Msg.error(this, "Analyzer not found: " + analyzerName);
                 return false;
             }
@@ -1970,23 +1935,6 @@ public class HeadlessProgramProvider implements ProgramProvider {
             if (children != null) for (java.io.File child : children) deleteRecursive(child);
         }
         f.delete();
-    }
-
-    /**
-     * Information about a Ghidra analyzer.
-     */
-    public static class AnalyzerInfo {
-        public final String name;
-        public final String description;
-        public final boolean enabled;
-        public final String priority;
-
-        public AnalyzerInfo(String name, String description, boolean enabled, String priority) {
-            this.name = name;
-            this.description = description;
-            this.enabled = enabled;
-            this.priority = priority;
-        }
     }
 
     /**

@@ -4,6 +4,19 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Headless engine persistence and analyzer options (source candidate)
+
+- Save changed programs before headless close when requested; preserve the open handle if saving fails.
+- Release loader-owned consumers independently from the provider-owned program handle to avoid project locks after release.
+- Report registered native analyzers with effective/default settings, descriptions, analysis types and priority; reject unrelated options as analyzer configuration.
+- Keep Briareus project routing in the Rust Ghidra Hand; this change does not restore the retired deployed Python bridge.
+
+## Pinned firmware-utils image integration (source candidate)
+
+- Build firmware-utils 2026.08.31 from fixed upstream source and verified SHA-256 against the engine's Ghidra installation; include its native library and archives in the image.
+- Include its JAR in the native worker classpath and require a headless registration/resource smoke under the runtime UID.
+- UEFIHelper is installed but not automatically executed against saved programs. Its mutation behavior and full PE/TE, nested firmware and cross-program workflows require separate acceptance.
+
 ## Briareus native Analyzer-G deployment
 
 - Remove the deployed Python MCP bridge from the Briareus-specific Compose entrypoint. The external Java engine and its existing volumes remain unchanged; Rust Analyzer-G owns routing.
