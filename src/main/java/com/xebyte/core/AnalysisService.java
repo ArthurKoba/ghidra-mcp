@@ -211,16 +211,26 @@ public class AnalysisService {
         Program program = pe.program();
 
         try {
+            AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
             Options options = program.getOptions(Program.ANALYSIS_PROPERTIES);
-            List<String> names = options.getOptionNames();
             List<Map<String, Object>> entries = new ArrayList<>();
-            for (String name : names) {
-                try {
-                    boolean enabled = options.getBoolean(name, false);
-                    entries.add(JsonHelper.mapOf("name", name, "enabled", enabled));
-                } catch (Exception ignored) {
-                    // Not a boolean option -- skip non-analyzer properties
+            for (String name : options.getOptionNames()) {
+                var analyzer = manager.getAnalyzer(name);
+                if (analyzer == null) {
+                    continue;
                 }
+                Object defaultValue = options.getDefaultValue(name);
+                if (!(defaultValue instanceof Boolean defaultEnabled)) {
+                    return Response.err("Missing registered analyzer default: " + name);
+                }
+                entries.add(JsonHelper.mapOf(
+                    "name", name,
+                    "enabled", options.getBoolean(name, defaultEnabled),
+                    "default_enabled", defaultEnabled,
+                    "description", analyzer.getDescription(),
+                    "analysis_type", analyzer.getAnalysisType().getName(),
+                    "priority", analyzer.getPriority().priority()
+                ));
             }
             return Response.ok(JsonHelper.mapOf("analyzers", entries, "count", entries.size()));
         } catch (Exception e) {
@@ -265,6 +275,31 @@ public class AnalysisService {
             ));
         } catch (Exception e) {
             return Response.err("Analysis failed: " + e.getMessage());
+        }
+    }
+
+    @McpTool(path = "/recover_direct_call_functions", method = "POST",
+            description = "Preview or recover missing functions at already decoded direct-call targets. Bounded and overlap-safe; does not infer indirect targets.",
+            category = "analysis")
+    public Response recoverDirectCallFunctions(
+            @Param(value = "dry_run", source = ParamSource.BODY, defaultValue = "true") boolean dryRun,
+            @Param(value = "max_candidates", source = ParamSource.BODY, defaultValue = "128") int maxCandidates,
+            @Param(value = "max_passes", source = ParamSource.BODY, defaultValue = "4") int maxPasses,
+            @Param(value = "program", defaultValue = "") String programName) {
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        Program program = pe.program();
+        try {
+            if (AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
+                return Response.err("Native auto-analysis is still active");
+            }
+            Map<String, Object> result = dryRun
+                    ? threadingStrategy.executeRead(() -> DirectCallRecovery.run(program, true, maxCandidates, maxPasses))
+                    : threadingStrategy.executeWrite(program, "Recover decoded direct-call functions",
+                        () -> DirectCallRecovery.run(program, false, maxCandidates, maxPasses));
+            return Response.ok(result);
+        } catch (Exception e) {
+            return Response.err("Direct-call recovery failed: " + e.getMessage());
         }
     }
 

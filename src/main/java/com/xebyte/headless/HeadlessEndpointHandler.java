@@ -1794,28 +1794,7 @@ public class HeadlessEndpointHandler {
     // ==========================================================================
 
     public String listAnalyzers(String programName) {
-        Program program = getProgram(programName);
-        if (program == null) return getProgramError(programName);
-        if (!(programProvider instanceof HeadlessProgramProvider)) {
-            return "{\"error\": \"Analyzer listing not supported in this mode\"}";
-        }
-        HeadlessProgramProvider hpp = (HeadlessProgramProvider) programProvider;
-        try {
-            List<HeadlessProgramProvider.AnalyzerInfo> analyzers = hpp.listAnalyzers(program);
-            StringBuilder sb = new StringBuilder("{\"analyzers\":[");
-            for (int i = 0; i < analyzers.size(); i++) {
-                if (i > 0) sb.append(",");
-                HeadlessProgramProvider.AnalyzerInfo a = analyzers.get(i);
-                sb.append("{\"name\":\"").append(escapeJson(a.name)).append("\",");
-                sb.append("\"description\":\"").append(escapeJson(a.description)).append("\",");
-                sb.append("\"enabled\":").append(a.enabled).append(",");
-                sb.append("\"priority\":").append(a.priority).append("}");
-            }
-            sb.append("],\"count\":").append(analyzers.size()).append("}");
-            return sb.toString();
-        } catch (Exception e) {
-            return "{\"error\": \"" + escapeJson(e.getMessage()) + "\"}";
-        }
+        return analysisService.listAnalyzers(programName).toJson();
     }
 
     public String configureAnalyzer(String programName, String analyzerName, Boolean enabled) {
@@ -1826,7 +1805,10 @@ public class HeadlessEndpointHandler {
         }
         HeadlessProgramProvider hpp = (HeadlessProgramProvider) programProvider;
         try {
-            hpp.configureAnalyzer(program, analyzerName, enabled);
+            if (!hpp.configureAnalyzer(program, analyzerName, enabled)) {
+                return "{\"error\": \"Analyzer configuration rejected: "
+                        + escapeJson(analyzerName) + "\"}";
+            }
             return "{\"success\": true, \"analyzer\": \"" + escapeJson(analyzerName) + "\"}";
         } catch (Exception e) {
             return "{\"error\": \"" + escapeJson(e.getMessage()) + "\"}";
