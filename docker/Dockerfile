@@ -180,6 +180,7 @@ RUN mkdir -p /app /data /projects /artifacts/inbox /artifacts/exports /artifacts
 COPY --from=builder /build/target/GhidraMCP-*.jar /app/GhidraMCP.jar
 COPY ghidra_scripts /app/ghidra_scripts
 COPY docker/FirmwareUtilsSmoke.java /app/firmware-smoke/FirmwareUtilsSmoke.java
+COPY docker/sunplus-smoke.sh /app/sunplus-smoke.sh
 COPY tests/fixtures/sunplus_sphe_audio_dsp/srvdsp.bin /app/test-fixtures/srvdsp.bin
 
 # Copy entrypoint script and fix line endings (Windows -> Unix)
@@ -207,38 +208,11 @@ RUN set -eux; \
       -scriptPath /app/firmware-smoke -postScript FirmwareUtilsSmoke.java \
       -deleteProject > "$SMOKE/smoke.log" 2>&1 || { cat "$SMOKE/smoke.log"; exit 1; }; \
     cat "$SMOKE/smoke.log"; \
-    grep -q FIRMWARE_UTILS_SMOKE_PASS "$SMOKE/smoke.log"
+    if grep -Eq 'REPORT SCRIPT ERROR|ERROR Abort' "$SMOKE/smoke.log"; then exit 1; fi; \
+    grep -Fq 'FirmwareUtilsSmoke.java> FIRMWARE_UTILS_SMOKE_PASS' "$SMOKE/smoke.log"
 
-# Runtime acceptance: the unprivileged worker user must be able to read the
-# precompiled SLEIGH artifact and instantiate the language through the same
-# headless import path used in production.
-RUN set -eux; \
-    LANG_DIR=/opt/ghidra/Ghidra/Processors/SunplusSPHEAudioDSP/data/languages; \
-    test -r "$LANG_DIR/sunplus_sphe_audio_dsp.sla"; \
-    printf '\\x19\\x82\\x0f\\x0a\\x00\\x0f\\x80\\x02\\x3a\\x80\\x02\\x1a' > /tmp/sunplus-sphe-smoke.bin; \
-    mkdir -p /tmp/sunplus-sphe-smoke-projects; \
-    /opt/ghidra/support/analyzeHeadless \
-      /tmp/sunplus-sphe-smoke-projects sunplus-sphe-smoke \
-      -import /tmp/sunplus-sphe-smoke.bin \
-      -loader BinaryLoader \
-      -processor "SunplusSPHEAudioDSP:BE:16:default" \
-      -cspec default \
-      -noanalysis \
-      -scriptPath /app/ghidra_scripts \
-      -postScript SunplusDSPDecodeSmoke.java \
-      -deleteProject; \
-    rm -f /tmp/sunplus-sphe-smoke.bin; \
-    mkdir -p /tmp/sunplus-srvdsp-projects; \
-    /opt/ghidra/support/analyzeHeadless \
-      /tmp/sunplus-srvdsp-projects sunplus-srvdsp \
-      -import /app/test-fixtures/srvdsp.bin \
-      -loader BinaryLoader \
-      -processor "SunplusSPHEAudioDSP:BE:16:default" \
-      -cspec default \
-      -scriptPath /app/ghidra_scripts \
-      -postScript SunplusSrvdspAnalyze.java \
-      -postScript SunplusSrvdspAcceptance.java \
-      -deleteProject
+# Require both real script PASS markers under the same runtime UID.
+RUN /bin/sh /app/sunplus-smoke.sh
 
 # Expose port
 EXPOSE 8089 8090 8091 8092 8093

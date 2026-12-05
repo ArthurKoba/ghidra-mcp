@@ -17,6 +17,7 @@ Complete version history for the Ghidra MCP Server project.
 
 - Build firmware-utils 2026.08.31 from fixed upstream source and verified SHA-256 against the engine's Ghidra installation; include its native library and archives in the image.
 - Include its JAR in the native worker classpath and require a headless registration/resource smoke under the runtime UID.
+- Require real Sunplus decode and srvdsp acceptance markers using an isolated script directory and the complete 36-word decode fixture. Headless script errors now fail the image build even if the process returns zero.
 - UEFIHelper is installed but not automatically executed against saved programs. Its mutation behavior and full PE/TE, nested firmware and cross-program workflows require separate acceptance.
 
 ## Briareus native Analyzer-G deployment
