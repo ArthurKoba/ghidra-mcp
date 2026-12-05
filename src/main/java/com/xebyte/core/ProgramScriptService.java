@@ -47,6 +47,23 @@ public class ProgramScriptService {
     private final ThreadingStrategy threadingStrategy;
     private static final String AUTO_ANALYSIS_COMPLETION_MESSAGE = "Auto-analysis completed";
     private static final Object SCRIPT_BUNDLE_HOST_LOCK = new Object();
+    private static final String EXPORT_ENGINE_BUILD = exportEngineBuild();
+
+    private static String exportEngineBuild() {
+        try (InputStream input = ProgramScriptService.class.getResourceAsStream(
+                "/com/xebyte/version.properties")) {
+            if (input == null) return null;
+            Properties props = new Properties();
+            props.load(input);
+            String stamp = props.getProperty("build.timestamp", "");
+            if (!stamp.matches("[0-9]{8}-[0-9]{6}")) return null;
+            return props.getProperty("app.version", "") + ":" +
+                    props.getProperty("ghidra.version", "") + ":" + stamp;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
 
     /**
      * Upper bound on the OSGi build/activate output echoed back in an error
@@ -1739,6 +1756,13 @@ public class ProgramScriptService {
         info.put("path", program.getDomainFile().getPathname());
         info.put("executable_path", program.getExecutablePath() != null ? program.getExecutablePath() : "");
         info.put("executable_format", program.getExecutableFormat());
+        // The imported binary identity and durable DomainFile identity serve
+        // different purposes. Export checkpoints must bind both, plus mapping.
+        info.put("source_sha256", program.getExecutableSHA256());
+        info.put("engine_build", EXPORT_ENGINE_BUILD);
+        info.put("domain_file_id", program.getDomainFile().getFileID());
+        info.put("domain_file_version", program.getDomainFile().getVersion());
+        info.put("domain_file_last_modified_ms", program.getDomainFile().getLastModifiedTime());
         info.put("language", program.getLanguageID().getIdAsString());
         info.put("compiler", program.getCompilerSpec().getCompilerSpecID().getIdAsString());
         info.put("address_size", program.getAddressFactory().getDefaultAddressSpace().getSize());
@@ -1747,6 +1771,15 @@ public class ProgramScriptService {
         info.put("max_address", program.getMaxAddress() != null ? program.getMaxAddress().toString() : "null");
         info.put("memory_size", program.getMemory().getSize());
         info.put("function_count", program.getFunctionManager().getFunctionCount());
+        // The native total includes imported external functions, which have
+        // no local C body and are not returned by getFunctions(true).
+        int externalFunctionCount = 0;
+        FunctionIterator externalFunctions = program.getFunctionManager().getExternalFunctions();
+        while (externalFunctions.hasNext()) {
+            externalFunctions.next();
+            externalFunctionCount++;
+        }
+        info.put("external_function_count", externalFunctionCount);
         info.put("symbol_count", program.getSymbolTable().getNumSymbols());
         info.put("data_type_count", program.getDataTypeManager().getDataTypeCount(true));
         info.put("creation_date", program.getCreationDate() != null ? program.getCreationDate().toString() : "unknown");

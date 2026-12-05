@@ -278,6 +278,31 @@ public class AnalysisService {
         }
     }
 
+    @McpTool(path = "/recover_direct_call_functions", method = "POST",
+            description = "Preview or recover missing functions at already decoded direct-call targets. Bounded and overlap-safe; does not infer indirect targets.",
+            category = "analysis")
+    public Response recoverDirectCallFunctions(
+            @Param(value = "dry_run", source = ParamSource.BODY, defaultValue = "true") boolean dryRun,
+            @Param(value = "max_candidates", source = ParamSource.BODY, defaultValue = "128") int maxCandidates,
+            @Param(value = "max_passes", source = ParamSource.BODY, defaultValue = "4") int maxPasses,
+            @Param(value = "program", defaultValue = "") String programName) {
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        Program program = pe.program();
+        try {
+            if (AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
+                return Response.err("Native auto-analysis is still active");
+            }
+            Map<String, Object> result = dryRun
+                    ? threadingStrategy.executeRead(() -> DirectCallRecovery.run(program, true, maxCandidates, maxPasses))
+                    : threadingStrategy.executeWrite(program, "Recover decoded direct-call functions",
+                        () -> DirectCallRecovery.run(program, false, maxCandidates, maxPasses));
+            return Response.ok(result);
+        } catch (Exception e) {
+            return Response.err("Direct-call recovery failed: " + e.getMessage());
+        }
+    }
+
     public Response analyzeDataRegion(String startAddressStr, int maxScanBytes,
                                     boolean includeXrefMap, boolean includeAssemblyPatterns,
                                     boolean includeBoundaryDetection) {

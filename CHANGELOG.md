@@ -9,6 +9,8 @@ Complete version history for the Ghidra MCP Server project.
 - Save changed programs before headless close when requested; preserve the open handle if saving fails.
 - Release loader-owned consumers independently from the provider-owned program handle to avoid project locks after release.
 - Report registered native analyzers with effective/default settings, descriptions, analysis types and priority; reject unrelated options as analyzer configuration.
+- Expose the imported binary SHA-256 and persistent DomainFile identity/version/last-modified time for project export provenance and conservative checkpoint reuse.
+- Recover bounded, already decoded direct-call targets without overlapping existing functions; preview by default. Report external function counts separately from local C bodies.
 - Keep Briareus project routing in the Rust Ghidra Hand; this change does not restore the retired deployed Python bridge.
 
 ## Pinned firmware-utils image integration (source candidate)
