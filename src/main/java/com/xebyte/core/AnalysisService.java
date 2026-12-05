@@ -304,7 +304,7 @@ public class AnalysisService {
     }
 
     @McpTool(path = "/recover_evidenced_functions", method = "POST",
-            description = "Recover decoded entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. No speculative targets or new call edges.",
+            description = "Recover entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. Bounded native disassembly of eligible undefined x86 entries; no speculative targets or new call edges.",
             category = "analysis")
     public Response recoverEvidencedFunctions(
             @Param(value = "dry_run", source = ParamSource.BODY, defaultValue = "true") boolean dryRun,
@@ -338,6 +338,84 @@ public class AnalysisService {
         }
         if (match == null) throw new IllegalArgumentException("Exact project program path must be open");
         return match;
+    }
+
+    @McpTool(path = "/apply_firmware_uefi_types", method = "POST",
+            description = "Apply or read back phase-specific native UEFI entry types from verified FFS provenance. Preserves existing signatures and instructions; unresolved phases are explicit.",
+            category = "analysis")
+    public Response applyFirmwareUefiTypes(
+            @Param(value = "program", description = "Exact open project program path") String programPath,
+            @Param(value = "verify_only", source = ParamSource.BODY, defaultValue = "true") boolean verifyOnly) {
+        try {
+            Program program = exactOpenProgram(programPath);
+            if (AutoAnalysisManager.getAnalysisManager(program).isAnalyzing())
+                return Response.err("Native auto-analysis is still active");
+            var result = verifyOnly
+                ? threadingStrategy.executeRead(() -> FirmwareUefiTypes.run(program, true))
+                : threadingStrategy.executeWrite(program, "Apply verified UEFI entry types",
+                    () -> FirmwareUefiTypes.run(program, false));
+            return Response.ok(result);
+        } catch (Exception e) {
+            return Response.err("UEFI typing failed: " + e.getMessage());
+        }
+    }
+
+    @McpTool(path = "/discover_firmware_guids", method = "POST",
+            description = "Discover known GUID bytes at native data-reference destinations using verified UEFI types. Preserves existing data and instructions; no call inference.",
+            category = "analysis")
+    public Response discoverFirmwareGuids(
+            @Param(value = "program", description = "Exact open project program path") String programPath,
+            @Param(value = "verify_only", source = ParamSource.BODY, defaultValue = "true") boolean verifyOnly) {
+        try {
+            Program program = exactOpenProgram(programPath);
+            if (AutoAnalysisManager.getAnalysisManager(program).isAnalyzing())
+                return Response.err("Native auto-analysis is still active");
+            var result = verifyOnly
+                ? threadingStrategy.executeRead(() -> FirmwareGuidDiscovery.run(program,true))
+                : threadingStrategy.executeWrite(program, "Discover referenced firmware GUIDs",
+                    () -> FirmwareGuidDiscovery.run(program,false));
+            return Response.ok(result);
+        } catch (Exception e) {
+            return Response.err("GUID discovery failed: " + e.getMessage());
+        }
+    }
+
+    @McpTool(path = "/propagate_firmware_table_types", method = "POST",
+            description = "Propagate verified UEFI entry service-table pointers using bounded native SSA and exact writes, preserving existing types. No interface-call inference.", category = "analysis")
+    public Response propagateFirmwareTableTypes(
+            @Param(value = "program") String programPath,
+            @Param(value = "verify_only", source = ParamSource.BODY, defaultValue = "true") boolean verifyOnly) {
+        try {
+            Program p=exactOpenProgram(programPath);
+            if(AutoAnalysisManager.getAnalysisManager(p).isAnalyzing()) return Response.err("Native auto-analysis is still active");
+            return Response.ok(verifyOnly
+                ? threadingStrategy.executeRead(() -> FirmwareTablePropagation.run(p,true))
+                : threadingStrategy.executeWrite(p,"Propagate native UEFI table types",() -> FirmwareTablePropagation.run(p,false)));
+        } catch(Exception e) {return Response.err("UEFI table propagation failed: "+e.getMessage());}
+    }
+
+    @McpTool(path = "/get_firmware_dispatch_requirements", description = "Read native firmware dispatch predicates and ordering requirements from verified module provenance. No runtime or call claim.", category = "analysis")
+    public Response getFirmwareDispatchRequirements(@Param(value="program") String programPath) {
+        try {
+            Program p=exactOpenProgram(programPath);
+            return Response.ok(threadingStrategy.executeRead(()->FirmwareDispatchEvidence.describe(p)));
+        } catch(Exception e) {return Response.err("Dispatch evidence failed: "+e.getMessage());}
+    }
+
+    @McpTool(path = "/validate_firmware_relations", method="POST",
+            description="Revalidate saved candidate or service dependency relations against two exact idle native programs without mutation.",category="analysis")
+    public Response validateFirmwareRelations(
+            @Param(value="program") String programPath,@Param(value="target_program") String targetPath,
+            @Param(value="scope_sha256",source=ParamSource.BODY) String scope,
+            @Param(value="services",source=ParamSource.BODY,defaultValue="false") boolean services) {
+        try {
+            Program source=exactOpenProgram(programPath),target=exactOpenProgram(targetPath);
+            if(source==target || programProvider.getAllOpenPrograms().length!=2 ||
+                AutoAnalysisManager.getAnalysisManager(source).isAnalyzing() ||
+                AutoAnalysisManager.getAnalysisManager(target).isAnalyzing())
+                return Response.err("Exactly two distinct idle program handles required");
+            return Response.ok(threadingStrategy.executeRead(()->FirmwareGuidRelations.validate(source,target,scope,services)));
+        } catch(Exception e) {return Response.err("Relation validation failed: "+e.getMessage());}
     }
 
     @McpTool(path = "/collect_firmware_guid_evidence",

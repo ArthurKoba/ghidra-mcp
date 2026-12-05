@@ -138,4 +138,48 @@ public class DirectCallRecoveryTest {
         assertThrows(IllegalArgumentException.class, () -> recover(false, 0));
         assertNull(program.getFunctionManager().getFunctionAt(builder.addr("0x1100")));
     }
+    @Test public void evidencedUndecodedEntryUsesNativeDisassemblyWithoutOverwritingData() throws Exception {
+        var target=builder.addr("0x1100");
+        var unrelated=builder.addr("0x1200");
+        builder.withTransaction(()->{
+            program.getListing().clearCodeUnits(target,target,false);
+            program.getListing().clearCodeUnits(unrelated,unrelated,false);
+        });
+        var threading=new com.xebyte.headless.DirectThreadingStrategy();
+        var preview=threading.executeRead(()->DirectCallRecovery.run(program,true,16,4,true));
+        assertTrue(preview.toString(),preview.toString().contains("bounded disassembly required"));
+        assertNull(program.getListing().getInstructionAt(target));
+        assertEquals(0,recover(false,4).get("created"));
+        var actual=threading.executeWrite(program,"native evidenced disassembly",
+            ()->DirectCallRecovery.run(program,false,16,4,true));
+        assertEquals(actual.toString(),1,actual.get("created"));
+        assertEquals(1,actual.get("decoded_entries"));
+        assertNotNull(program.getFunctionManager().getFunctionAt(target));
+        assertNull(program.getListing().getInstructionAt(unrelated));
+    }
+
+    @Test public void evidencedTargetWithDefinedDataIsNotDecoded() throws Exception {
+        var target=builder.addr("0x1100");
+        builder.withTransaction(()->program.getListing().clearCodeUnits(target,target,false));
+        builder.applyDataType("0x1100",ghidra.program.model.data.ByteDataType.dataType);
+        var threading=new com.xebyte.headless.DirectThreadingStrategy();
+        var result=threading.executeWrite(program,"protected data recovery",
+            ()->DirectCallRecovery.run(program,false,16,4,true));
+        assertEquals(0,result.get("created"));
+        assertNull(program.getListing().getInstructionAt(target));
+        assertNotNull(program.getListing().getDefinedDataAt(target));
+    }
+    @Test public void incompleteNativeDecodeRollsBackBeforeNextRecovery() throws Exception {
+        var target=builder.addr("0x1100");
+        var boundary=target.add(1);
+        builder.withTransaction(()->program.getListing().clearCodeUnits(target,target,false));
+        builder.setBytes("0x1100","90");
+        builder.applyDataType("0x1101",ghidra.program.model.data.ByteDataType.dataType);
+        var threading=new com.xebyte.headless.DirectThreadingStrategy();
+        assertThrows(IllegalStateException.class,()->threading.executeWrite(program,"reject partial native decode",
+            ()->DirectCallRecovery.run(program,false,16,4,true)));
+        assertNull(program.getListing().getInstructionAt(target));
+        assertNull(program.getFunctionManager().getFunctionAt(target));
+        assertNotNull(program.getListing().getDefinedDataAt(boundary));
+    }
 }

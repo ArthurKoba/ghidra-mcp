@@ -1,0 +1,168 @@
+package com.xebyte.core;
+
+import ghidra.framework.Application;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.mem.MemoryBlock;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+/** Recognize known GUID bytes at existing native data-reference destinations.
+ * Never scan code blindly, clear listing units, rename symbols, or infer calls.
+ * Caller owns the transaction; an insertion/readback error rolls back all edits.
+ */
+final class FirmwareGuidDiscovery {
+    private static final String GUID = "/UefiBaseType.h/EFI_GUID";
+    private static final int MAX_DESTINATIONS=65_536, MAX_REFERENCES=250_000, MAX_MATCHES=2048;
+    private static final int MAX_DATABASE_BYTES=2*1024*1024;
+    private record Match(Address address, UUID guid, String name, Address from, String state) {}
+    private record Database(Map<UUID,String> names,String digest) {}
+
+    private static Database database() throws Exception {
+        var file=Application.getModuleDataFile("ghidra-firmware-utils","guids.csv").getFile(true);
+        byte[] bytes;
+        try (var in=Files.newInputStream(file.toPath())) {
+            bytes=in.readNBytes(MAX_DATABASE_BYTES+1);
+        }
+        if (bytes.length==0 || bytes.length>MAX_DATABASE_BYTES)
+            throw new IllegalStateException("Native GUID database outside bounds");
+        var names=new HashMap<UUID,String>();
+        for (String line:new String(bytes,StandardCharsets.UTF_8).split("\\R")) {
+            int comma=line.indexOf(',');
+            if (comma!=36 || line.length()>1024) throw new IllegalStateException("Invalid native GUID database row");
+            UUID id=UUID.fromString(line.substring(0,comma));
+            String name=line.substring(comma+1);
+            if (name.isBlank() || name.chars().anyMatch(Character::isISOControl))
+                throw new IllegalStateException("Invalid native GUID database name");
+            String old=names.putIfAbsent(id,name);
+            if (old!=null && !old.equals(name)) throw new IllegalStateException("Ambiguous native GUID database");
+        }
+        return new Database(names,sha(bytes));
+    }
+
+    private static String sha(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+
+    private static boolean eligibleBlock(Program p, MemoryBlock b) {
+        return b!=null && b.isLoaded() && b.isInitialized() && !b.isExecute() &&
+            !b.isExternalBlock() && !b.isOverlay() &&
+            b.getStart().getAddressSpace().equals(p.getAddressFactory().getDefaultAddressSpace());
+    }
+
+    private static UUID guid(Program p, Address address) throws Exception {
+        byte[] bytes=new byte[16];
+        if (p.getMemory().getBytes(address,bytes)!=16)
+            throw new IllegalStateException("Native GUID bytes incomplete");
+        ByteBuffer b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        return new UUID(Integer.toUnsignedLong(b.getInt())<<32 |
+            (long)Short.toUnsignedInt(b.getShort())<<16 | Short.toUnsignedInt(b.getShort()),
+            b.order(ByteOrder.BIG_ENDIAN).getLong());
+    }
+
+    private static String state(Program p,Address start,DataType type) {
+        var listing=p.getListing();
+        var current=listing.getDefinedDataAt(start);
+        if (current!=null && current.getLength()==16 &&
+            GUID.equals(current.getDataType().getPathName()) &&
+            current.getDataType().isEquivalent(type)) return "typed";
+        for (int i=0;i<16;i++) {
+            Address a=start.add(i);
+            if (listing.getDefinedDataContaining(a)!=null || listing.getInstructionContaining(a)!=null ||
+                p.getFunctionManager().getFunctionContaining(a)!=null) return "blocked";
+            // A separately referenced or named interior address may belong to a
+            // different object. Preserve it rather than merging the regions.
+            if (i>0 && (p.getReferenceManager().getReferenceCountTo(a)>0 ||
+                p.getSymbolTable().getPrimarySymbol(a)!=null)) return "blocked";
+        }
+        return "eligible";
+    }
+
+    static Map<String,Object> run(Program p,boolean verifyOnly) throws Exception {
+        var entry=FirmwareUefiTypes.run(p,true);
+        if (entry.get("complete")!=Boolean.TRUE)
+            return JsonHelper.mapOf("success",true,"path",p.getDomainFile().getPathname(),"program",p.getName(),
+                "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Verified UEFI entry types required");
+        DataType type=p.getDataTypeManager().getDataType(GUID);
+        if (type==null || type.getLength()!=16) throw new IllegalStateException("Verified EFI_GUID type unavailable");
+        var db=database();
+        var matches=new TreeMap<Address,Match>();
+        var memory=p.getMemory();
+        var refs=p.getReferenceManager();
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        int destinations=0,references=0;
+        boolean bounded=false;
+        var it=refs.getReferenceDestinationIterator(memory.getLoadedAndInitializedAddressSet(),true);
+        while(it.hasNext()) {
+            if (++destinations>MAX_DESTINATIONS || System.nanoTime()-deadline>=0) {bounded=true;break;}
+            Address a=it.next();
+            MemoryBlock block=memory.getBlock(a);
+            if (!eligibleBlock(p,block) || block.getEnd().subtract(a)<15) continue;
+            UUID id=guid(p,a);
+            String name=db.names().get(id);
+            if (name==null || id.equals(new UUID(0,0))) continue;
+            Address from=null;
+            var incoming=refs.getReferencesTo(a);
+            while(incoming.hasNext()) {
+                if (++references>MAX_REFERENCES || System.nanoTime()-deadline>=0) {bounded=true;break;}
+                var r=incoming.next();
+                Address f=r.getFromAddress();
+                if (r.isMemoryReference() && r.getReferenceType().isData() && !r.getReferenceType().isWrite() &&
+                    p.getListing().getInstructionAt(f)!=null &&
+                    p.getFunctionManager().getFunctionContaining(f)!=null &&
+                    (from==null || f.compareTo(from)<0)) from=f;
+            }
+            if (bounded) break;
+            if (from==null) continue;
+            if (matches.size()>=MAX_MATCHES) {bounded=true;break;}
+            matches.put(a,new Match(a,id,name,from,state(p,a,type)));
+        }
+        // Never mutate based on a truncated candidate plan.
+        if (bounded) return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
+            "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Native GUID discovery budget reached",
+            "bounded",true,"candidate_count",matches.size());
+        int created=0,typed=0,blocked=0,eligible=0;
+        List<Map<String,Object>> evidence=new ArrayList<>();
+        for (Match m:matches.values()) {
+            String state=m.state();
+            if ("eligible".equals(state) && !verifyOnly) {
+                if (!"eligible".equals(state(p,m.address(),type)))
+                    throw new IllegalStateException("GUID candidate overlap changed during apply");
+                p.getListing().createData(m.address(),type);
+                if (!"typed".equals(state(p,m.address(),type)))
+                    throw new IllegalStateException("Native GUID type readback failed");
+                state="typed";
+                created++;
+            }
+            if ("typed".equals(state)) typed++;
+            else if ("blocked".equals(state)) blocked++;
+            else eligible++;
+            evidence.add(JsonHelper.mapOf("address",m.address().toString(),"address_space",m.address().getAddressSpace().getName(),
+                "guid",m.guid().toString(),"database_name",m.name(),"referenced_from",m.from().toString(),
+                "reference_space",m.from().getAddressSpace().getName(),"state",state));
+        }
+        String digest=sha(JsonHelper.toJson(JsonHelper.mapOf("entry_signature_sha256",entry.get("signature_sha256"),
+            "database_sha256",db.digest(),"matches",evidence)).getBytes(StandardCharsets.UTF_8));
+        return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
+            "verify_only",verifyOnly,"complete",eligible==0 && blocked==0,"changed",created>0,"bounded",false,
+            "candidate_count",matches.size(),"typed_count",typed,"blocked_count",blocked,"eligible_count",eligible,
+            "created_count",created,"evidence_sha256",digest,"database_sha256",db.digest(),
+            "evidence_kind","known_guid_bytes_with_native_data_reference","resolved_calls",0,
+            "samples",evidence.subList(0,Math.min(16,evidence.size())));
+    }
+
+    private FirmwareGuidDiscovery() {}
+}

@@ -25,6 +25,8 @@ public class HeadlessManagementService {
     private final HeadlessProgramProvider programProvider;
     private final GhidraServerManager serverManager;
     private final ArtifactStageStore artifactStageStore;
+    // One bounded, immutable, source-specific enumeration; no Ghidra handles.
+    private volatile FirmwareContainerInventory.Snapshot preparedFirmware;
 
     public HeadlessManagementService(HeadlessProgramProvider programProvider,
                                      GhidraServerManager serverManager) {
@@ -168,10 +170,48 @@ public class HeadlessManagementService {
     public Response artifactStageCancel(
             @Param(value = "stage_id", source = ParamSource.BODY) String stageId) {
         try {
-            return Response.ok(requireArtifactStageStore().cancel(stageId));
+            var result = requireArtifactStageStore().cancel(stageId);
+            preparedFirmware = null;
+            return Response.ok(result);
         } catch (Exception e) {
             return Response.err(e.getMessage());
         }
+    }
+
+    @McpTool(path = "/inventory_firmware_container", method = "POST",
+            description = "Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact. Does not import programs or establish complete corpus coverage.",
+            category = "headless")
+    public Response inventoryFirmwareContainer(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha256) {
+        if (filePath == null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot() == null
+                || SecurityConfig.getInstance().getFileRoot().isBlank())
+            return Response.err("Configured file root and staged path required");
+        File file = resolveWithinRootOrLog(filePath, "/inventory_firmware_container");
+        if (file == null) return Response.err(FILE_ROOT_DENY);
+        preparedFirmware = null;
+        try {
+            var prepared = FirmwareContainerInventory.prepare(file, sha256);
+            preparedFirmware = prepared;
+            return Response.ok(prepared.inventory());
+        } catch (Exception e) { return Response.err("Native firmware inventory failed: " + e.getMessage()); }
+    }
+
+    @McpTool(path = "/import_firmware_section", method = "POST",
+            description = "Import one exact native PE or TE firmware section with verified source and section digests, persistent provenance and readback. No raw fallback or overwrite.",
+            category = "headless")
+    public Response importFirmwareSection(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha256,
+            @Param(value = "section_path", source = ParamSource.BODY) String sectionPath,
+            @Param(value = "section_sha256", source = ParamSource.BODY) String sectionSha) {
+        if (filePath == null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot() == null
+                || SecurityConfig.getInstance().getFileRoot().isBlank())
+            return Response.err("Configured file root and staged path required");
+        File file = resolveWithinRootOrLog(filePath, "/import_firmware_section");
+        if (file == null) return Response.err(FILE_ROOT_DENY);
+        try { return Response.ok(FirmwareContainerInventory.importSection(programProvider,file,sha256,sectionPath,sectionSha,preparedFirmware)); }
+        catch (Exception e) { return Response.err("Native firmware section import failed: " + e.getMessage()); }
     }
 
     // ========================================================================

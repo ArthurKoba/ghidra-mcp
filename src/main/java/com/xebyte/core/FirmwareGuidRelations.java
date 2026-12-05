@@ -191,7 +191,10 @@ final class FirmwareGuidRelations {
         }
         previousServiceTargets.sort(String::compareTo);
         previousTargets.sort(String::compareTo);
+        var dispatch=FirmwareDispatchEvidence.collect(program);
         return JsonHelper.mapOf("success", true, "program_identity", id,
+                "dispatch_complete",dispatch.complete(),"firmware_container_sha256",dispatch.container(),
+                "ffs_guid",dispatch.fileGuid(),"dispatch_order_guids",dispatch.orderGuids(),"dispatch_push_guids",dispatch.pushGuids(),
                 "complete", scan.complete, "scanned_items", scan.visited, "observations", records,
                 "previous_targets", previousTargets, "previous_service_targets", previousServiceTargets, "bound_targets", NativeImportBindings.targetPaths(program),
                 "scope_sha256", scope,
@@ -208,13 +211,15 @@ final class FirmwareGuidRelations {
         return (serviceGraph ? SERVICE_PREFIX : PREFIX) + scope + "." + sha(targetPath);
     }
 
-    private record Graph(Map<Address, String> rows, int candidates, int bindings, int dependencies, String digest) {}
+    private record Graph(Map<Address, String> rows, int candidates, int bindings, int dependencies, int dispatch, int interfaces, String digest) {}
 
     private static Graph graph(Map<Address, String> rows) throws Exception {
         int count = 0;
         int candidates = 0;
         int bindings = 0;
         int dependencies = 0;
+        int dispatch = 0;
+        int interfaces = 0;
         int bytes = 0;
         MessageDigest hash = MessageDigest.getInstance("SHA-256");
         for (var entry : rows.entrySet()) {
@@ -234,6 +239,8 @@ final class FirmwareGuidRelations {
                     case "candidate_guid_match" -> candidates++;
                     case "native_import_binding" -> bindings++;
                     case "static_service_dependency" -> dependencies++;
+                    case "dispatch_ordering", "dispatch_requirement_candidate" -> dispatch++;
+                    case "static_interface_method_candidate" -> interfaces++;
                     default -> throw new IllegalStateException("Unknown native relation kind");
                 }
             }
@@ -243,7 +250,7 @@ final class FirmwareGuidRelations {
             hash.update(data);
             hash.update((byte) 0);
         }
-        return new Graph(rows, candidates, bindings, dependencies, HexFormat.of().formatHex(hash.digest()));
+        return new Graph(rows, candidates, bindings, dependencies, dispatch, interfaces, HexFormat.of().formatHex(hash.digest()));
     }
 
     private static Graph existing(Program source, String name) throws Exception {
@@ -277,6 +284,16 @@ final class FirmwareGuidRelations {
         String targetPath = (String) targetId.get("path");
         if (sourceId.get("path").equals(targetPath)) throw new IllegalArgumentException("Distinct program paths required");
         String mapName = mapName(scope, targetPath);
+        var sourceFirmware=FirmwareDispatchEvidence.collect(source);
+        var targetFirmware=FirmwareDispatchEvidence.collect(target);
+        if (!sourceFirmware.container().equals(targetFirmware.container())) {
+            Graph empty=graph(new TreeMap<>());
+            boolean changed=persist(source,mapName,empty,dryRun);
+            return JsonHelper.mapOf("success",true,"dry_run",dryRun,"changed",changed,
+                "source_identity",sourceId,"target_identity",targetId,"scope_sha256",scope,
+                "relation_count",0,"native_import_binding_count",0,"dispatch_relation_count",0,
+                "relation_sha256",empty.digest(),"kind","candidate_guid_match","resolved_calls",0);
+        }
         Scan a = scan(source);
         Scan b = scan(target);
         if (!a.complete || !b.complete) {
@@ -301,6 +318,10 @@ final class FirmwareGuidRelations {
             if (++count > MAX_EDGES) throw new IllegalArgumentException("Native relation edge bound exceeded");
             relations.computeIfAbsent(binding.source(), k -> new ArrayList<>()).add(binding.edge());
         }
+        for(var edge:FirmwareDispatchEvidence.ordering(sourceFirmware,targetFirmware)) {
+            if(++count>MAX_EDGES) throw new IllegalArgumentException("Dispatch ordering bound exceeded");
+            relations.computeIfAbsent(source.getImageBase(),k->new ArrayList<>()).add(edge);
+        }
         Map<Address,String> rows = new TreeMap<>();
         for (var entry : relations.entrySet()) {
             rows.put(entry.getKey(), JsonHelper.toJson(JsonHelper.mapOf(
@@ -312,6 +333,7 @@ final class FirmwareGuidRelations {
         return JsonHelper.mapOf("success", true, "dry_run", dryRun, "changed", changed,
                 "source_identity", sourceId, "target_identity", targetId, "scope_sha256", scope,
                 "relation_count", next.candidates(), "native_import_binding_count", next.bindings(),
+                "dispatch_relation_count",next.dispatch(),
                 "relation_sha256", next.digest(),
                 "kind", "candidate_guid_match", "resolved_calls", 0);
     }
@@ -352,8 +374,12 @@ final class FirmwareGuidRelations {
         }
         Map<Address,List<Map<String,Object>>> matches=new TreeMap<>();
         int count=0;
+        var sourceFirmware=FirmwareDispatchEvidence.collect(source);
+        var targetFirmware=FirmwareDispatchEvidence.collect(target);
+        boolean sameVersion=sourceFirmware.container().isEmpty() && targetFirmware.container().isEmpty() ||
+            !sourceFirmware.container().isEmpty() && sourceFirmware.container().equals(targetFirmware.container());
         for (var c:consumers) {
-            if (!"consumer".equals(c.get("role"))) continue;
+            if (!sameVersion || !"consumer".equals(c.get("role"))) continue;
             var candidates=byGuid.get(c.get("family")+":"+c.get("guid"));
             if (candidates==null) continue;
             if (!(c.get("call") instanceof Map<?,?> call)) throw new IllegalStateException("Invalid call observation");
@@ -367,7 +393,25 @@ final class FirmwareGuidRelations {
                     "kind","static_service_dependency","source",c,"target",p,
                     "source_evidence_sha256",sourceDigest,"target_evidence_sha256",targetDigest,
                     "runtime_success_verified",false,"abi_verified",false,"resolved_call",false));
+                for(var edge:interfaceCandidates(c,p)) {
+                    if(++count>MAX_EDGES) throw new IllegalArgumentException("Interface candidate bound exceeded");
+                    var use=(Map<?,?>)edge.get("consumer_method");
+                    var methodCall=(Map<?,?>)use.get("call");
+                    var methodSpace=source.getAddressFactory().getAddressSpace(String.valueOf(methodCall.get("address_space")));
+                    if(methodSpace==null) throw new IllegalStateException("Missing native method call space");
+                    Address methodAt=methodSpace.getAddress(Long.parseUnsignedLong(String.valueOf(methodCall.get("address")),16));
+                    var instruction=source.getListing().getInstructionAt(methodAt);
+                    if(instruction==null || !instruction.getFlowType().isCall() || !instruction.getFlowType().isComputed())
+                        throw new IllegalStateException("Stale native method call");
+                    edge.put("source_evidence_sha256",sourceDigest);
+                    edge.put("target_evidence_sha256",targetDigest);
+                    matches.computeIfAbsent(methodAt,k->new ArrayList<>()).add(edge);
+                }
             }
+        }
+        for(var edge:FirmwareDispatchEvidence.producers(FirmwareDispatchEvidence.collect(source),FirmwareDispatchEvidence.collect(target),producers)) {
+            if(++count>MAX_EDGES) throw new IllegalArgumentException("Dispatch relation bound exceeded");
+            matches.computeIfAbsent(source.getImageBase(),k->new ArrayList<>()).add(edge);
         }
         Map<Address,String> rows=new TreeMap<>();
         for (var entry:matches.entrySet()) rows.put(entry.getKey(),JsonHelper.toJson(JsonHelper.mapOf(
@@ -377,7 +421,30 @@ final class FirmwareGuidRelations {
         boolean changed=persist(source,mapName(scope,targetPath,true),next,dryRun);
         return JsonHelper.mapOf("success",true,"dry_run",dryRun,"changed",changed,"kind","static_service_dependency",
             "source_identity",sourceId,"target_identity",targetId,"scope_sha256",scope,
-            "relation_count",next.dependencies(),"relation_sha256",next.digest(),"resolved_calls",0);
+            "relation_count",next.dependencies(),"dispatch_relation_count",next.dispatch(),"interface_candidate_count",next.interfaces(),"relation_sha256",next.digest(),"resolved_calls",0);
+    }
+
+    static List<Map<String,Object>> interfaceCandidates(Map<String,Object> consumer,Map<String,Object> producer) {
+        if(!(consumer.get("interface_uses") instanceof List<?> uses) ||
+            !(producer.get("interface_publication") instanceof Map<?,?> publication) ||
+            !(publication.get("methods") instanceof List<?> methods) || uses.size()>16 || methods.size()>16 ||
+            !consumer.get("guid").equals(producer.get("guid")) || !consumer.get("family").equals(producer.get("family")))
+            return List.of();
+        var result=new ArrayList<Map<String,Object>>();
+        for(Object use:uses) {
+            if(!(use instanceof Map<?,?> u) || !"conditional_located_interface_method".equals(u.get("kind")) ||
+                !publication.get("type").equals(u.get("type")) || !publication.get("size").equals(u.get("size"))) continue;
+            for(Object method:methods) {
+                if(!(method instanceof Map<?,?> m) || !u.get("slot_offset").equals(m.get("slot_offset")) ||
+                    !u.get("abi").equals(m.get("abi")) || !u.get("method").equals(m.get("method"))) continue;
+                result.add(JsonHelper.mapOf("kind","static_interface_method_candidate",
+                    "consumer_method",u,"producer_method",m,"consumer_lookup",consumer.get("call"),
+                    "producer_publication",producer.get("call"),"guid",consumer.get("guid"),
+                    "native_signature_compatible",true,"unique_runtime_target_verified",false,
+                    "runtime_success_verified",false,"resolved_call",false));
+            }
+        }
+        return result;
     }
 
     static Map<String,Object> readServices(Program source,String targetPath,String scope) throws Exception {
@@ -386,7 +453,7 @@ final class FirmwareGuidRelations {
         for (String row:graph.rows().values()) records.add(JsonHelper.parseJson(row));
         return JsonHelper.mapOf("success",true,"source_identity",identity(source),"target_path",targetPath,
             "scope_sha256",scope,"kind","static_service_dependency","relation_count",graph.dependencies(),
-            "relation_sha256",graph.digest(),"records",records,"target_currently_verified",false,"resolved_calls",0);
+            "dispatch_relation_count",graph.dispatch(),"interface_candidate_count",graph.interfaces(),"relation_sha256",graph.digest(),"records",records,"source_currently_verified",false,"target_currently_verified",false,"resolved_calls",0);
     }
 
     static Map<String, Object> read(Program source, String targetPath, String scope) throws Exception {
@@ -395,8 +462,30 @@ final class FirmwareGuidRelations {
         for (String row : graph.rows().values()) records.add(JsonHelper.parseJson(row));
         return JsonHelper.mapOf("success", true, "source_identity", identity(source),
                 "target_path", targetPath, "scope_sha256", scope, "relation_count", graph.candidates(), "native_import_binding_count", graph.bindings(),
-                "relation_sha256", graph.digest(), "kind", "candidate_guid_match", "records", records,
+                "dispatch_relation_count",graph.dispatch(),"relation_sha256", graph.digest(), "kind", "candidate_guid_match", "records", records,
+                "source_currently_verified",false,
                 "target_currently_verified", false);
+    }
+
+    static Map<String,Object> validate(Program source,Program target,String scope,boolean services) throws Exception {
+        String path=target.getDomainFile().getPathname();
+        var saved=existing(source,mapName(scope,path,services));
+        Map<String,Object> fresh;
+        if(services) {
+            var a=FirmwareServiceEvidence.analyze(source,scope,true);
+            var b=FirmwareServiceEvidence.analyze(target,scope,true);
+            if(a.get("complete")!=Boolean.TRUE || b.get("complete")!=Boolean.TRUE)
+                return JsonHelper.mapOf("success",true,"current",false,"state","unverified","resolved_calls",0);
+            String ah=(String)a.get("evidence_sha256"),bh=(String)b.get("evidence_sha256");
+            if(!FirmwareServiceEvidence.read(source,scope,null).digest().equals(ah) ||
+               !FirmwareServiceEvidence.read(target,scope,null).digest().equals(bh))
+                return JsonHelper.mapOf("success",true,"current",false,"state","stale_service_observations","resolved_calls",0);
+            fresh=linkServices(source,target,scope,ah,bh,true);
+        } else fresh=link(source,target,scope,true);
+        boolean current=saved.digest().equals(fresh.get("relation_sha256"));
+        return JsonHelper.mapOf("success",true,"current",current,"state",current?"current":"stale",
+            "source_identity",identity(source),"target_identity",identity(target),"scope_sha256",scope,
+            "saved_sha256",saved.digest(),"current_sha256",fresh.get("relation_sha256"),"resolved_calls",0);
     }
 
     private FirmwareGuidRelations() {}

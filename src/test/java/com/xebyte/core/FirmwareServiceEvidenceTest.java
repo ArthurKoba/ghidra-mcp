@@ -110,4 +110,115 @@ public class FirmwareServiceEvidenceTest {
             assertEquals(1,FirmwareGuidRelations.read(a,"/producer.efi",SCOPE).get("native_import_binding_count"));
         } finally {project.close();}
     }
+    private void saveInterfaceFixture(GhidraProject project,String name,boolean producer) throws Exception {
+        var builder=new ProgramBuilder(name,ProgramBuilder._X64,"windows",null);
+        try {
+            Program p=builder.getProgram();
+            builder.createMemory(".data","0x1000",0x300);
+            builder.setBytes("0x1000","78 56 34 12 34 12 34 12 12 34 12 34 56 78 9a bc");
+            builder.createMemory(".text","0x2000",0x300);
+            builder.withTransaction(()->p.getMemory().getBlock(".text").setExecute(true));
+            String code=producer?"48 83 ec 28 31 c9 ba 40 10 00 00 e8 f0 00 00 00 48 83 c4 28 c3":
+                "48 83 ec 38 31 c9 ba 00 10 00 00 45 31 c0 45 31 c9 48 c7 44 24 20 00 11 00 00 e8 e1 00 00 00 48 8b 04 25 00 11 00 00 ff 10 48 83 c4 38 c3";
+            builder.setBytes("0x2000",code);
+            builder.setBytes("0x2100","31 c0 c3");
+            builder.setBytes("0x2200","31 c0 c3");
+            builder.disassemble("0x2100",3);builder.createFunction("0x2100");
+            builder.disassemble("0x2200",3);builder.createFunction("0x2200");
+            builder.disassemble("0x2000",code.split(" ").length);builder.createFunction("0x2000");
+            if(producer) {
+                builder.setBytes("0x1040","10 00 00 80 00 00 00 00 00 10 00 00 00 00 00 00 80 10 00 00 00 00 00 00");
+                builder.setBytes("0x1080","00 22 00 00 00 00 00 00");
+            }
+            var threading=new com.xebyte.headless.DirectThreadingStrategy();
+            threading.executeWrite(p,"synthetic native interface types",()->{
+                var mgr=p.getDataTypeManager();
+                var guid=mgr.resolve(new StructureDataType("EFI_GUID",16,mgr),DataTypeConflictHandler.KEEP_HANDLER);
+                p.getListing().createData(builder.addr("0x1000"),guid);
+                var def=new FunctionDefinitionDataType("FixtureMethod",mgr);
+                def.setReturnType(UnsignedLongLongDataType.dataType);
+                def.setCallingConvention("__fastcall");
+                var iface=new StructureDataType("FIXTURE_PPI",0,mgr);
+                iface.add(new PointerDataType(def,8,mgr),"Method",null);
+                var resolved=mgr.resolve(iface,DataTypeConflictHandler.KEEP_HANDLER);
+                var descriptor=new StructureDataType("EFI_PEI_PPI_DESCRIPTOR",0,mgr);
+                descriptor.add(UnsignedLongLongDataType.dataType,"Flags",null);
+                descriptor.add(new PointerDataType(guid,8,mgr),"Guid",null);
+                descriptor.add(new PointerDataType(VoidDataType.dataType,8,mgr),"Ppi",null);
+                var desc=mgr.resolve(descriptor,DataTypeConflictHandler.KEEP_HANDLER);
+                if(producer) {
+                    p.getListing().createData(builder.addr("0x1040"),desc);
+                    p.getListing().createData(builder.addr("0x1080"),resolved);
+                    for(String[] pair:new String[][]{{"0x1048","0x1000"},{"0x1050","0x1080"},{"0x1080","0x2200"}})
+                        p.getReferenceManager().addMemoryReference(builder.addr(pair[0]),builder.addr(pair[1]),
+                            ghidra.program.model.symbol.RefType.DATA,SourceType.USER_DEFINED,0);
+                    var method=p.getFunctionManager().getFunctionAt(builder.addr("0x2200"));
+                    method.updateFunction("__fastcall",new ReturnParameterImpl(UnsignedLongLongDataType.dataType,p),
+                        List.of(),Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,false,SourceType.USER_DEFINED);
+                } else {
+                    p.getListing().clearCodeUnits(builder.addr("0x1100"),builder.addr("0x1107"),false);
+                    p.getListing().createData(builder.addr("0x1100"),new PointerDataType(resolved,8,mgr));
+                }
+                Function callee=p.getFunctionManager().getFunctionAt(builder.addr("0x2100"));
+                callee.setName(producer?"EFI_PEI_INSTALL_PPI":"EFI_PEI_LOCATE_PPI",SourceType.USER_DEFINED);
+                List<Parameter> params=new ArrayList<>();
+                for(int i=0;i<(producer?2:5);i++) {
+                    DataType type=i==1?new PointerDataType(producer?desc:guid,8,mgr):
+                        i==4?new PointerDataType(new PointerDataType(VoidDataType.dataType,8,mgr),8,mgr):
+                        new PointerDataType(VoidDataType.dataType,8,mgr);
+                    params.add(new ParameterImpl("arg"+i,type,p));
+                }
+                callee.updateFunction("__fastcall",new ReturnParameterImpl(UnsignedLongLongDataType.dataType,p),
+                    params,Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,false,SourceType.USER_DEFINED);
+                p.setExecutableSHA256((producer?"d":"c").repeat(64));
+                return null;
+            });
+            project.getRootFolder().createFile(name,p,TaskMonitor.DUMMY);
+        } finally {builder.dispose();}
+    }
+    @Test public void actualNativePpiPublicationAndLocatedMethodCandidate() throws Exception {
+        String root=temp.getRoot().getAbsolutePath();
+        GhidraProject project=GhidraProject.createProject(root,"native-interface",false);
+        project.setDeleteOnClose(false);
+        try {saveInterfaceFixture(project,"consumer.efi",false);saveInterfaceFixture(project,"producer.efi",true);}
+        finally {project.close();}
+        project=GhidraProject.openProject(root,"native-interface");
+        try {
+            Program a=project.openProgram("/","consumer.efi",false),b=project.openProgram("/","producer.efi",false);
+            var threading=new com.xebyte.headless.DirectThreadingStrategy();
+            var ca=threading.executeWrite(a,"consumer evidence",()->FirmwareServiceEvidence.analyze(a,SCOPE,false));
+            var pb=threading.executeWrite(b,"producer evidence",()->FirmwareServiceEvidence.analyze(b,SCOPE,false));
+            assertEquals(ca.toString(),1,ca.get("observation_count"));assertEquals(pb.toString(),1,pb.get("observation_count"));
+            String ah=(String)ca.get("evidence_sha256"),bh=(String)pb.get("evidence_sha256");
+            var cons=FirmwareServiceEvidence.records(a,SCOPE,ah).getFirst();
+            var prod=FirmwareServiceEvidence.records(b,SCOPE,bh).getFirst();
+            assertTrue(prod.toString(),prod.containsKey("interface_publication"));
+            if(!cons.containsKey("interface_uses")) {
+                var d=new ghidra.app.decompiler.DecompInterface();
+                try {
+                    d.openProgram(a);
+                    var f=a.getFunctionManager().getFunctionAt(a.getAddressFactory().getDefaultAddressSpace().getAddress(0x2000));
+                    var r=d.decompileFunction(f,15,TaskMonitor.DUMMY);
+                    var ops=r.getHighFunction().getPcodeOps();
+                    while(ops.hasNext()) {
+                        var op=ops.next();
+                        System.out.println("FIXTURE Pcode: "+op.getSeqnum()+" "+op);
+                        for(var v:op.getInputs()) System.out.println("   "+v+" def="+v.getDef()+" type="+(v.getHigh()==null?"null":v.getHigh().getDataType()));
+                    }
+                } finally {d.dispose();}
+            }
+            assertTrue(cons.toString(),cons.containsKey("interface_uses"));
+            var linked=threading.executeWrite(a,"conditional interface method",
+                ()->FirmwareGuidRelations.linkServices(a,b,SCOPE,ah,bh,false));
+            assertEquals(linked.toString(),1,linked.get("interface_candidate_count"));
+            assertEquals(0,linked.get("resolved_calls"));
+            assertEquals(true,FirmwareGuidRelations.validate(a,b,SCOPE,true).get("current"));
+            project.save(a);project.save(b);
+            threading.executeWrite(a,"fixture change GUID",()->{
+                a.getMemory().setByte(a.getAddressFactory().getDefaultAddressSpace().getAddress(0x1000),(byte)0x79);
+                return null;
+            });
+            assertEquals(false,FirmwareGuidRelations.validate(a,b,SCOPE,true).get("current"));
+        } finally {project.close();}
+    }
 }

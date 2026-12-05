@@ -1,7 +1,7 @@
 {
   "version": "7.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 269,
+  "total_endpoints": 276,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -224,6 +224,16 @@
         "strict_mode"
       ],
       "description": "Apply data type"
+    },
+    {
+      "path": "/apply_firmware_uefi_types",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Apply or read back phase-specific native UEFI entry types from verified FFS provenance. Preserves existing signatures and instructions; unresolved phases are explicit."
     },
     {
       "path": "/apply_function_documentation",
@@ -1049,6 +1059,16 @@
       "description": "Disassemble function"
     },
     {
+      "path": "/discover_firmware_guids",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Discover known GUID bytes at native data-reference destinations using verified UEFI types. Preserves existing data and instructions; no call inference."
+    },
+    {
       "path": "/embed_struct_field",
       "method": "POST",
       "category": "datatype",
@@ -1330,6 +1350,15 @@
         "program"
       ],
       "description": "Get field access context"
+    },
+    {
+      "path": "/get_firmware_dispatch_requirements",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program"
+      ],
+      "description": "Read native firmware dispatch predicates and ordering requirements from verified module provenance. No runtime or call claim."
     },
     {
       "path": "/get_firmware_guid_relations",
@@ -1683,6 +1712,18 @@
       "description": "Import a binary file from disk into the current Ghidra project and open it. For raw firmware binaries, specify language (e.g. 'ARM:LE:32:Cortex') and optionally compiler_spec (e.g. 'default')."
     },
     {
+      "path": "/import_firmware_section",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "section_path",
+        "section_sha256"
+      ],
+      "description": "Import one exact native PE or TE firmware section with verified source and section digests, persistent provenance and readback. No raw fallback or overwrite."
+    },
+    {
       "path": "/import_program",
       "method": "POST",
       "category": "headless",
@@ -1705,6 +1746,16 @@
         "program"
       ],
       "description": "Inspect memory bytes"
+    },
+    {
+      "path": "/inventory_firmware_container",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256"
+      ],
+      "description": "Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact. Does not import programs or establish complete corpus coverage."
     },
     {
       "path": "/link_firmware_guid_candidates",
@@ -2178,6 +2229,16 @@
       "description": "Temporarily enable, disable, or query scoped automation prompt handling"
     },
     {
+      "path": "/propagate_firmware_table_types",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Propagate verified UEFI entry service-table pointers using bounded native SSA and exact writes, preserving existing types. No interface-call inference."
+    },
+    {
       "path": "/read_memory",
       "method": "GET",
       "category": "analysis",
@@ -2219,7 +2280,7 @@
         "max_passes",
         "program"
       ],
-      "description": "Recover decoded entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. No speculative targets or new call edges."
+      "description": "Recover entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. Bounded native disassembly of eligible undefined x86 entries; no speculative targets or new call edges."
     },
     {
       "path": "/recreate_struct",
@@ -2902,6 +2963,18 @@
         "program"
       ],
       "description": "Validate data type syntax"
+    },
+    {
+      "path": "/validate_firmware_relations",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "services"
+      ],
+      "description": "Revalidate saved candidate or service dependency relations against two exact idle native programs without mutation."
     },
     {
       "path": "/validate_function_prototype",

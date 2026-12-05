@@ -22,13 +22,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **269 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **276 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **269 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **276 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -58,7 +58,7 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **269 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **276 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
@@ -629,7 +629,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-269 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+276 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -687,7 +687,9 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `export_program` - Export an open or project-resident program to a Ghidra Zip File (.gzf)
 - `get_project_info` - Get info about the currently open project
 - `get_storage_info` - Report configured artifact/project/script roots and whether they are present and writable
+- `import_firmware_section` - Import one exact native PE or TE firmware section with verified source and section digests, persistent provenance and readback
 - `import_program` - Import a Ghidra Zip File (.gzf) into the currently open project as a new DomainFile under target_folder (default '/')
+- `inventory_firmware_container` - Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact
 - `load_program` - Load a binary file into the headless server for analysis
 - `load_program_from_project` - Load program from Ghidra project (headless)
 - `open_project` - Open an existing Ghidra project (.gpr file or directory)
@@ -843,6 +845,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `analyze_function_completeness` - Analyze documentation completeness
 - `analyze_struct_field_usage` - Analyze struct field usage
 - `apply_data_classification` - Apply data classification
+- `apply_firmware_uefi_types` - Apply or read back phase-specific native UEFI entry types from verified FFS provenance
 - `batch_apply_documentation` - Apply all documentation to a function in one call
 - `can_rename_at_address` - Check if address can be renamed
 - `clear_instruction_flow_override` - Clear flow override
@@ -854,6 +857,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `detect_array_bounds` - Detect array bounds
 - `detect_crypto_constants` - Detect crypto constants
 - `detect_malware_behaviors` - Detect malware behaviors
+- `discover_firmware_guids` - Discover known GUID bytes at native data-reference destinations using verified UEFI types
 - `extract_iocs_with_context` - Extract IOCs with context
 - `find_anti_analysis_techniques` - Find anti-analysis techniques
 - `find_code_gaps` - Find gaps of undefined bytes between functions in executable memory
@@ -861,6 +865,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `find_next_undefined_function` - Find next undefined function
 - `get_assembly_context` - Get assembly context
 - `get_field_access_context` - Get field access context
+- `get_firmware_dispatch_requirements` - Read native firmware dispatch predicates and ordering requirements from verified module provenance
 - `get_firmware_guid_relations` - Read persisted native GUID candidate relations by scope and target path
 - `get_firmware_service_dependencies` - Read persisted static producer-consumer dependency observations
 - `get_firmware_service_evidence` - Read native typed static UEFI service observations for a verified evidence digest; historical evidence is not runtime proof
@@ -869,12 +874,14 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `link_firmware_guid_candidates` - Compare two exact open program paths and persist native per-address GUID candidate relations in the source Program database
 - `link_firmware_service_dependencies` - Persist scoped static producer-consumer dependency observations from two exact programs and verified native evidence digests
 - `list_analyzers` - List available analysis plugins
+- `propagate_firmware_table_types` - Propagate verified UEFI entry service-table pointers using bounded native SSA and exact writes, preserving existing types
 - `read_memory` - Read raw memory
 - `recover_direct_call_functions` - Preview or recover missing functions at already decoded direct-call targets
-- `recover_evidenced_functions` - Recover decoded entries from native direct calls, unique computed-call references, typed function pointers and registered entry points
+- `recover_evidenced_functions` - Recover entries from native direct calls, unique computed-call references, typed function pointers and registered entry points
 - `run_analysis` - Run auto-analysis on the current program
 - `search_instructions` - Search for instructions by mnemonic and/or operand substring
 - `suggest_field_names` - Suggest field names
+- `validate_firmware_relations` - Revalidate saved candidate or service dependency relations against two exact idle native programs without mutation
 
 ### Cross-Binary Documentation & Archive
 

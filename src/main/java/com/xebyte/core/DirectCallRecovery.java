@@ -1,6 +1,7 @@
 package com.xebyte.core;
 
 import ghidra.app.cmd.function.CreateFunctionCmd;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
@@ -31,14 +32,16 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Bounded recovery of already-decoded entries using native, concrete evidence.
+ * Bounded recovery of entries using native, concrete evidence.
  * The legacy direct-only contract remains available. The broader pass adds
  * typed function-pointer data, constant stores to typed slots, unique existing
- * computed-call references, and registered external entry points. It does not invent an indirect call edge.
+ * computed-call references, and registered external entry points, plus bounded
+ * stock disassembly of eligible undefined x86 entries. It does not invent an indirect call edge.
  */
 final class DirectCallRecovery {
     private static final long MAX_SCANNED = 1_000_000;
     private static final long MAX_BODY_ADDRESSES = 65_536;
+    private static final long MAX_NEW_DECODE_BYTES = 4096;
     private static final int MAX_CANDIDATES = 512;
     private static final int MAX_PASSES = 8;
     private static final int MAX_TYPE_DEPTH = 16;
@@ -57,17 +60,19 @@ final class DirectCallRecovery {
         final int capacity;
         final long budget;
         final long deadline;
+        final boolean extended;
         long scanned;
         long instructions;
         long dataComponents;
         boolean bounded;
 
-        Scan(Program program, Set<Address> examined, int capacity, long budget, long deadline) {
+        Scan(Program program, Set<Address> examined, int capacity, long budget, long deadline, boolean extended) {
             this.program = program;
             this.examined = examined;
             this.capacity = capacity;
             this.budget = budget;
             this.deadline = deadline;
+            this.extended = extended;
         }
 
         boolean step() {
@@ -81,7 +86,7 @@ final class DirectCallRecovery {
 
         void offer(Address target, Address source, String kind) {
             if (bounded || examined.contains(target) || targets.containsKey(target)
-                    || !eligible(program, target)) return;
+                    || !eligible(program, target, extended)) return;
             if (targets.size() >= capacity) {
                 bounded = true;
                 return;
@@ -266,10 +271,12 @@ final class DirectCallRecovery {
         int passes = 0;
         boolean bounded = false;
         boolean converged = false;
+        int decodedEntries = 0;
+        int unresolvedEntries = 0;
         for (int pass = 0; pass < maxPasses; pass++) {
             passes++;
             Scan scan = new Scan(program, examined, maxCandidates - examined.size(),
-                    MAX_SCANNED - scanned, deadline);
+                    MAX_SCANNED - scanned, deadline, extended);
             scan.scanInstructions(extended);
             if (extended && !scan.bounded) scan.scanExtended();
             scanned += scan.scanned;
@@ -303,9 +310,35 @@ final class DirectCallRecovery {
                         checkCancelled();
                     }
                 };
+                AddressSetView decodedRegion = null;
+                if (program.getListing().getInstructionAt(target) == null) {
+                    if (!extended || !eligible(program,target,true)) {
+                        results.add(record(program,target,evidence,"rejected","entry no longer eligible"));
+                        continue;
+                    }
+                    if (dryRun) {
+                        results.add(record(program,target,evidence,"candidate","native entry evidence; bounded disassembly required"));
+                        continue;
+                    }
+                    decodedRegion = decodeEntry(program,target,monitor);
+                    if (monitor.isCancelled()) bounded=true;
+                    if (decodedRegion == null) {
+                        unresolvedEntries++;
+                        results.add(record(program,target,evidence,"rejected","native entry could not be decoded within the undefined executable region"));
+                        continue;
+                    }
+                    decodedEntries++;
+                }
                 AddressSetView body = CreateFunctionCmd.getFunctionBody(monitor, program, target);
                 String reason = monitor.isCancelled() ? "native body traversal budget exhausted"
                         : rejectBody(program, target, body);
+                if (decodedRegion != null && (reason != null || !decodedRegion.contains(body) ||
+                        !body.contains(decodedRegion) || !closedDecodedBody(program,body))) {
+                    // The surrounding adapter transaction must roll back a
+                    // partial decode; otherwise a later pass could accept it
+                    // as previously decoded evidence.
+                    throw new IllegalStateException("Newly decoded entry has an unverified body boundary at "+target);
+                }
                 if (monitor.isCancelled()) bounded = true;
                 if (reason != null) {
                     results.add(record(program, target, evidence, "rejected", reason));
@@ -324,7 +357,7 @@ final class DirectCallRecovery {
                 }
             }
             if (dryRun || passCreated == 0) {
-                converged = !bounded && !dryRun;
+                converged = !bounded && !dryRun && unresolvedEntries==0;
                 break;
             }
             if (bounded || examined.size() >= maxCandidates || scanned >= MAX_SCANNED || pass + 1 == maxPasses) {
@@ -336,19 +369,68 @@ final class DirectCallRecovery {
                 "dry_run", dryRun, "created", created, "passes", passes,
                 "scanned_instructions", instructions, "scanned_data_components", dataComponents,
                 "scanned_evidence_items", scanned, "bounded", bounded,
+                "decoded_entries", decodedEntries, "unresolved_entries", unresolvedEntries,
                 "converged", converged, "evidence_kind", extended ? "native_function_evidence" : DIRECT,
                 "results", results);
     }
 
-    private static boolean eligible(Program program, Address target) {
+    private static boolean eligible(Program program, Address target, boolean allowUndefined) {
         MemoryBlock block = program.getMemory().getBlock(target);
-        return block != null && block.isExecute() && block.isInitialized() && !block.isExternalBlock()
-                && program.getListing().getInstructionAt(target) != null
-                && program.getFunctionManager().getFunctionContaining(target) == null;
+        if (block==null || !block.isExecute() || !block.isInitialized() || block.isExternalBlock() ||
+                block.isOverlay() || program.getFunctionManager().getFunctionContaining(target)!=null) return false;
+        if(program.getListing().getInstructionAt(target)!=null) return true;
+        // Only a supported native x86 context and an existing concrete entry
+        // witness may seed disassembly. Never clear a defined listing unit.
+        return allowUndefined && java.util.Set.of("x86:LE:32:default","x86:LE:64:default").contains(program.getLanguageID().toString()) &&
+            program.getListing().getInstructionContaining(target)==null &&
+            program.getListing().getDefinedDataContaining(target)==null &&
+            program.getListing().getUndefinedDataAt(target)!=null;
+    }
+
+    private static AddressSetView decodeEntry(Program p,Address target,TaskMonitorAdapter monitor) throws Exception {
+        var block=p.getMemory().getBlock(target);
+        Address end=target.addNoWrap(Math.min(MAX_NEW_DECODE_BYTES-1,block.getEnd().subtract(target)));
+        var undefined=p.getListing().getUndefinedRanges(new AddressSet(target,end),true,monitor);
+        var range=undefined.getRangeContaining(target);
+        if(range==null) return null;
+        var allowed=new AddressSet(target,range.getMaxAddress());
+        if(p.getFunctionManager().getFunctionsOverlapping(allowed).hasNext()) return null;
+        // Use the stock disassembler on one evidence-seeded bounded region.
+        // Disable automatic analysis; the managed job owns subsequent passes.
+        var command=new DisassembleCommand(target,allowed,true);
+        command.enableCodeAnalysis(false);
+        boolean applied=command.applyTo(p,monitor);
+        var decoded=command.getDisassembledAddressSet();
+        if(!applied || decoded==null || decoded.isEmpty() || monitor.isCancelled() ||
+                p.getListing().getInstructionAt(target)==null)
+            throw new IllegalStateException("Native disassembly not verified at "+target);
+        if(!allowed.contains(decoded)) throw new IllegalStateException("Native disassembly escaped evidence region");
+        return decoded;
+    }
+
+    private static boolean closedDecodedBody(Program p,AddressSetView body) {
+        // Do not turn a decode stopped by the resource boundary into a
+        // complete function. Known tail targets are accepted, unknown exits aren't.
+        var it=p.getListing().getInstructions(body,true);
+        boolean terminal=false;
+        while(it.hasNext()) {
+            var instruction=it.next();
+            Address fall=instruction.getFallThrough();
+            if(fall!=null && (!body.contains(fall) || p.getListing().getInstructionAt(fall)==null)) return false;
+            var flow=instruction.getFlowType();
+            if(flow.isJump() && !flow.isCall()) {
+                if(flow.isComputed()) return false;
+                for(Address to:instruction.getFlows()) {
+                    if(!body.contains(to) && p.getFunctionManager().getFunctionAt(to)==null) return false;
+                }
+            }
+            terminal|=flow.isTerminal() || (flow.isJump() && fall==null && !flow.isComputed());
+        }
+        return terminal;
     }
 
     private static String rejectBody(Program program, Address target, AddressSetView body) {
-        if (!eligible(program, target)) return "target no longer eligible";
+        if (!eligible(program, target,false)) return "target no longer eligible";
         if (body == null || !body.contains(target) || body.getNumAddresses() > MAX_BODY_ADDRESSES) {
             return "invalid or excessive native function body";
         }
