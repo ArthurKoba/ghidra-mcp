@@ -1,7 +1,7 @@
 {
   "version": "7.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 276,
+  "total_endpoints": 278,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -427,6 +427,20 @@
         "program"
       ],
       "description": "Report of source file strings and their FUN_* functions"
+    },
+    {
+      "path": "/bind_firmware_existing_section",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "section_path",
+        "section_sha256",
+        "program_path",
+        "domain_file_id"
+      ],
+      "description": "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis."
     },
     {
       "path": "/bulk_fuzzy_match",
@@ -2107,6 +2121,17 @@
         "path"
       ],
       "description": "Load program from Ghidra project (headless)"
+    },
+    {
+      "path": "/match_firmware_existing",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "folder"
+      ],
+      "description": "Preflight an exact saved firmware folder against prepared native source sections and original FileBytes. No mutations."
     },
     {
       "path": "/mcp/health",

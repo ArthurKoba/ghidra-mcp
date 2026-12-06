@@ -206,16 +206,15 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             System.out.println("Ghidra initialized in headless mode");
         }
 
-        // Initialize the OSGi/BundleHost subsystem used by GhidraScriptProvider.
-        // In GUI mode this is done by GhidraScriptMgrPlugin; in headless we must do it
-        // explicitly or every /run_ghidra_script and /run_script_inline call throws
-        // NullPointerException at JavaScriptProvider.getScriptInstance() because
-        // GhidraScriptUtil.bundleHost is null.
-        //
-        // Gated on GHIDRA_MCP_ALLOW_SCRIPTS (via SecurityConfig) to avoid the Felix
-        // OSGi framework startup cost (~hundreds of ms) when script execution is
-        // disabled (default since v5.4.1). Held for the lifetime of the server;
-        // released by stop().
+        // Some stock analyzers (e.g. WindowsResourceReference) invoke installed
+        // system scripts even when caller script execution is forbidden.
+        // Initialize their native runtime before any analysis, without registering
+        // arbitrary workspace/user sources or changing the REST authorization gate.
+        if (!SecurityConfig.getInstance().areScriptsAllowed()) {
+            initializeSystemAnalyzerBundles();
+            return;
+        }
+        // The authorized user-script path below retains its existing behavior.
         if (SecurityConfig.getInstance().areScriptsAllowed()) {
             try {
                 // BundleHost.add() inspects each path: an existing directory yields a
@@ -289,6 +288,36 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                                 + t.getMessage());
                 t.printStackTrace();
             }
+        }
+    }
+
+    /** The dedicated headless process must only see installed system script
+     * directories when callers are not authorized to execute user scripts. */
+    void initializeSystemAnalyzerBundles() throws Exception {
+        if (scriptingBundleHostAcquired || GhidraScriptUtil.getBundleHost()!=null)
+            throw new IllegalStateException("Unexpected existing native script bundle host");
+        var trusted=GhidraScriptUtil.getSystemScriptDirectories();
+        var user=GhidraScriptUtil.getUserScriptDirectory();
+        var host=GhidraScriptUtil.acquireBundleHostReference();
+        scriptingBundleHostAcquired=true;
+        try {
+            // Merely disabling a bundle is insufficient: native findScriptByName
+            // also searches disabled directories. Remove the user source entirely.
+            if (host.getGhidraBundle(user)!=null) host.remove(user);
+            var expected=new java.util.HashSet<String>();
+            for(var directory:trusted) expected.add(directory.getCanonicalPath());
+            for(var directory:host.getBundleFiles()) {
+                if(!expected.contains(directory.getCanonicalPath()))
+                    throw new IllegalStateException("Unexpected native analyzer script directory");
+            }
+            if(host.getBundleFiles().isEmpty() ||
+                GhidraScriptUtil.getScriptSourceDirectories().stream().anyMatch(user::equals))
+                throw new IllegalStateException("Native analyzer script isolation not established");
+            System.out.println("Native system analyzer bundles initialized (user scripts disabled)");
+        } catch(Exception e) {
+            GhidraScriptUtil.releaseBundleHostReference();
+            scriptingBundleHostAcquired=false;
+            throw e;
         }
     }
 

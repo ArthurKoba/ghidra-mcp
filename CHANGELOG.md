@@ -25,6 +25,11 @@ Complete version history for the Ghidra MCP Server project.
 
 - Extend native entry typing to PEI and DXE core and traditional/combined MM drivers with phase-specific signatures. Use stock, bounded evidence-seeded disassembly for eligible undefined x86 function entries; reject and roll back unverified body boundaries. Keep SEC, ambiguous PEI/DXE and unsupported MM foundation entries unresolved.
 
+- Bind existing saved firmware programs to native FFS and DEPEX provenance after a complete one-to-one preflight of original FileBytes, exact source digests and DomainFile identities. Preserve existing paths, program names and annotations without importing replacements. Report missing initialized executable mappings separately from verified source identity.
+
+- Refine native DEFAULT primitive pointer placeholders in verified firmware entry signatures while preserving protected signatures. Recognize referenced known GUID data in initialized executable sections only where it does not overlap native code, defined data, function bodies or entry/flow targets.
+- Initialize installed system analyzer script bundles in the headless adapter when caller script execution is disabled; exclude user script sources and retain all existing script authorization checks.
+
 ## Headless engine persistence and analyzer options (source candidate)
 
 - Save changed programs before headless close when requested; preserve the open handle if saving fails.

@@ -91,7 +91,15 @@ final class FirmwareUefiTypes {
             .digest(sectionPath.getBytes(StandardCharsets.UTF_8)));
         String expectedPath="/firmware/"+container.substring(0,32)+"/"+container.substring(32)+"/"+
             key.substring(0,32)+"/module-"+key.substring(32);
-        require(expectedPath.equals(p.getDomainFile().getPathname()),"Program path differs from native firmware provenance");
+        if(provenance.get("existing_binding") instanceof Map<?,?> binding) {
+            require(p.getDomainFile().getPathname().equals(binding.get("path")) &&
+                p.getDomainFile().getFileID().equals(binding.get("domain_file_id")) &&
+                p.getLanguageID().toString().equals(binding.get("language")) &&
+                section.get("sha256").equals(binding.get("original_file_sha256")),
+                "Existing binding differs from verified native program identity");
+        } else {
+            require(expectedPath.equals(p.getDomainFile().getPathname()),"Program path differs from native firmware provenance");
+        }
         require(section.get("owner") instanceof Map<?,?>,"Missing FFS owner");
         Map<?,?> owner=(Map<?,?>)section.get("owner");
         require(owner.get("ffs_guid") instanceof String guid && guid.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),"Missing FFS GUID");
@@ -256,6 +264,17 @@ final class FirmwareUefiTypes {
         return true;
     }
 
+    /** Refine only native default primitive placeholders, not named structs,
+     * analyst signatures, typedefs, or nested pointer interpretations. */
+    private static boolean defaultPlaceholder(Parameter parameter) {
+        if (parameter.getSource()!=SourceType.DEFAULT) return false;
+        DataType type=parameter.getDataType();
+        if (type instanceof AbstractIntegerDataType) return true;
+        if (!(type instanceof Pointer pointer)) return false;
+        DataType target=pointer.getDataType();
+        return target!=null && (Undefined.isUndefined(target) || target instanceof AbstractIntegerDataType);
+    }
+
     private static boolean untyped(Function f,Context c) {
         String existing=f.getCallingConventionName();
         String defaultConvention=f.getProgram().getCompilerSpec().getDefaultCallingConvention().getName();
@@ -266,7 +285,7 @@ final class FirmwareUefiTypes {
             java.util.Arrays.stream(f.getParameters()).allMatch(param->
                 (param.getSource()==SourceType.DEFAULT || param.getSource()==SourceType.ANALYSIS) &&
                 param.getComment()==null && (Undefined.isUndefined(param.getDataType()) ||
-                    (param.getSource()==SourceType.DEFAULT && param.getDataType() instanceof AbstractIntegerDataType)) &&
+                    defaultPlaceholder(param)) &&
                 param.getDataType().getLength()==c.pointerSize()) &&
             (Undefined.isUndefined(f.getReturnType()) || f.getReturnType() instanceof VoidDataType) &&
             f.getReturn().getSource()!=SourceType.USER_DEFINED && f.getReturn().getComment()==null;

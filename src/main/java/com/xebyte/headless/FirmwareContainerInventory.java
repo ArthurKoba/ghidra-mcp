@@ -188,6 +188,34 @@ final class FirmwareContainerInventory {
         return operation.run(fs,monitor,result);
     }
 
+    /** Rehash the exact staged container before using an immutable native snapshot. */
+    static void verifySnapshot(Snapshot snapshot, File file, String sha, TaskMonitor monitor) throws Exception {
+        if (snapshot == null || !snapshot.matches(file,sha) || !file.isFile() ||
+                file.length()<=0 || file.length()>MAX_INPUT)
+            throw new IllegalArgumentException("Matching prepared native firmware inventory required");
+        try (var in=Files.newInputStream(file.toPath())) {
+            if (!sha.equals(hash(in,file.length(),monitor)))
+                throw new IllegalArgumentException("Prepared firmware source changed");
+        }
+    }
+
+    static Map<String,Object> provenanceFields(Map<String,Object> inventory, Map<?,?> row, String loader) {
+        var dependencies = new ArrayList<Object>();
+        for(Object candidate:(List<?>)inventory.get("sections")) {
+            Map<?,?> item=(Map<?,?>)candidate;
+            if(row.get("owner").equals(item.get("owner")) && "dispatch_expression".equals(item.get("kind")))
+                dependencies.add(item);
+        }
+        var result=JsonHelper.mapOf("schema",1,"container_sha256",inventory.get("container_sha256"),
+            "section",row,"loader",loader,"depex_sections",dependencies);
+        if("ifd".equals(inventory.get("container_filesystem_type"))) {
+            result.put("container_filesystem_type","ifd");
+            result.put("bios_region_path",inventory.get("bios_region_path"));
+            result.put("flash_regions",inventory.get("flash_regions"));
+        }
+        return result;
+    }
+
     private static final String PROVENANCE = "Briareus Firmware Provenance v1";
 
     /** Import exactly one verified section through its native loader. No raw fallback,
@@ -207,18 +235,12 @@ final class FirmwareContainerInventory {
         Snapshot snapshot = prepared != null && prepared.matches(file,containerSha) ? prepared : null;
         return withInventory(file, containerSha, snapshot, (fs, monitor, inventory) -> {
             Map<?,?> row = null;
-            var dependencies = new ArrayList<Object>();
             for (Object candidate : (List<?>) inventory.get("sections")) {
                 Map<?,?> item = (Map<?,?>) candidate;
                 if (sectionPath.equals(item.get("path"))) row = item;
             }
             if (row == null || !sectionSha.equals(row.get("sha256")) || !"native_executable_section_candidate".equals(row.get("kind")))
                 throw new IllegalArgumentException("Executable section identity does not match native inventory");
-            for (Object candidate : (List<?>) inventory.get("sections")) {
-                Map<?,?> item = (Map<?,?>) candidate;
-                if (row.get("owner").equals(item.get("owner")) && "dispatch_expression".equals(item.get("kind")))
-                    dependencies.add(item);
-            }
             String loader = switch ((String) row.get("section_type")) {
                 case "PE32 Image Section" -> "ghidra.app.util.opinion.PeLoader";
                 case "TE Image Section" -> "firmware.uefi_te.TELoader";
@@ -228,13 +250,7 @@ final class FirmwareContainerInventory {
             String folder = "/firmware/" + containerSha.substring(0,32) + "/" + containerSha.substring(32) + "/" + key.substring(0,32);
             String name = "module-" + key.substring(32);
             String path = folder + "/" + name;
-            var provenanceFields=JsonHelper.mapOf("schema",1,"container_sha256",containerSha,
-                "section",row,"loader",loader,"depex_sections",dependencies);
-            if("ifd".equals(inventory.get("container_filesystem_type"))) {
-                provenanceFields.put("container_filesystem_type","ifd");
-                provenanceFields.put("bios_region_path",inventory.get("bios_region_path"));
-                provenanceFields.put("flash_regions",inventory.get("flash_regions"));
-            }
+            var provenanceFields=provenanceFields(inventory,row,loader);
             String provenance=JsonHelper.toJson(provenanceFields);
             if (provenance.getBytes(StandardCharsets.UTF_8).length > MAX_OUTPUT)
                 throw new IllegalArgumentException("Module provenance budget exceeded");

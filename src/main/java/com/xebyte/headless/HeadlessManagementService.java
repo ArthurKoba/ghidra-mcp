@@ -27,6 +27,7 @@ public class HeadlessManagementService {
     private final ArtifactStageStore artifactStageStore;
     // One bounded, immutable, source-specific enumeration; no Ghidra handles.
     private volatile FirmwareContainerInventory.Snapshot preparedFirmware;
+    private volatile FirmwareExistingBinding.Plan preparedExisting;
 
     public HeadlessManagementService(HeadlessProgramProvider programProvider,
                                      GhidraServerManager serverManager) {
@@ -172,6 +173,7 @@ public class HeadlessManagementService {
         try {
             var result = requireArtifactStageStore().cancel(stageId);
             preparedFirmware = null;
+            preparedExisting = null;
             return Response.ok(result);
         } catch (Exception e) {
             return Response.err(e.getMessage());
@@ -190,6 +192,7 @@ public class HeadlessManagementService {
         File file = resolveWithinRootOrLog(filePath, "/inventory_firmware_container");
         if (file == null) return Response.err(FILE_ROOT_DENY);
         preparedFirmware = null;
+        preparedExisting = null;
         try {
             var prepared = FirmwareContainerInventory.prepare(file, sha256);
             preparedFirmware = prepared;
@@ -212,6 +215,43 @@ public class HeadlessManagementService {
         if (file == null) return Response.err(FILE_ROOT_DENY);
         try { return Response.ok(FirmwareContainerInventory.importSection(programProvider,file,sha256,sectionPath,sectionSha,preparedFirmware)); }
         catch (Exception e) { return Response.err("Native firmware section import failed: " + e.getMessage()); }
+    }
+
+    @McpTool(path = "/match_firmware_existing", method = "POST",
+            description = "Preflight an exact saved firmware folder against prepared native source sections and original FileBytes. No mutations.",
+            category = "headless")
+    public Response matchFirmwareExisting(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha,
+            @Param(value = "folder", source = ParamSource.BODY) String folder) {
+        preparedExisting=null;
+        if(filePath==null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot()==null ||
+            SecurityConfig.getInstance().getFileRoot().isBlank()) return Response.err("Configured file root and staged path required");
+        File file=resolveWithinRootOrLog(filePath,"/match_firmware_existing");
+        if(file==null)return Response.err(FILE_ROOT_DENY);
+        try {
+            var plan=FirmwareExistingBinding.prepare(programProvider,file,sha,folder,preparedFirmware);
+            preparedExisting=plan;
+            return Response.ok(plan.describe());
+        } catch(Exception e) {return Response.err("Existing firmware preflight failed: "+e.getMessage());}
+    }
+
+    @McpTool(path = "/bind_firmware_existing_section", method = "POST",
+            description = "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis.",
+            category = "headless")
+    public Response bindFirmwareExistingSection(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha,
+            @Param(value = "section_path", source = ParamSource.BODY) String section,
+            @Param(value = "section_sha256", source = ParamSource.BODY) String sectionSha,
+            @Param(value = "program_path", source = ParamSource.BODY) String path,
+            @Param(value = "domain_file_id", source = ParamSource.BODY) String fileId) {
+        if(filePath==null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot()==null ||
+            SecurityConfig.getInstance().getFileRoot().isBlank())return Response.err("Configured file root and staged path required");
+        File file=resolveWithinRootOrLog(filePath,"/bind_firmware_existing_section");
+        if(file==null)return Response.err(FILE_ROOT_DENY);
+        try {return Response.ok(FirmwareExistingBinding.bind(programProvider,file,sha,section,sectionSha,path,fileId,preparedExisting));}
+        catch(Exception e){return Response.err("Existing firmware provenance binding failed: "+e.getMessage());}
     }
 
     // ========================================================================

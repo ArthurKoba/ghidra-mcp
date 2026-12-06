@@ -58,7 +58,7 @@ final class FirmwareGuidDiscovery {
     }
 
     private static boolean eligibleBlock(Program p, MemoryBlock b) {
-        return b!=null && b.isLoaded() && b.isInitialized() && !b.isExecute() &&
+        return b!=null && b.isLoaded() && b.isInitialized() &&
             !b.isExternalBlock() && !b.isOverlay() &&
             b.getStart().getAddressSpace().equals(p.getAddressFactory().getDefaultAddressSpace());
     }
@@ -82,7 +82,8 @@ final class FirmwareGuidDiscovery {
         for (int i=0;i<16;i++) {
             Address a=start.add(i);
             if (listing.getDefinedDataContaining(a)!=null || listing.getInstructionContaining(a)!=null ||
-                p.getFunctionManager().getFunctionContaining(a)!=null) return "blocked";
+                p.getFunctionManager().getFunctionContaining(a)!=null ||
+                p.getSymbolTable().isExternalEntryPoint(a)) return "blocked";
             // A separately referenced or named interior address may belong to a
             // different object. Preserve it rather than merging the regions.
             if (i>0 && (p.getReferenceManager().getReferenceCountTo(a)>0 ||
@@ -115,11 +116,13 @@ final class FirmwareGuidDiscovery {
             String name=db.names().get(id);
             if (name==null || id.equals(new UUID(0,0))) continue;
             Address from=null;
+            boolean flowTarget=false;
             var incoming=refs.getReferencesTo(a);
             while(incoming.hasNext()) {
                 if (++references>MAX_REFERENCES || System.nanoTime()-deadline>=0) {bounded=true;break;}
                 var r=incoming.next();
                 Address f=r.getFromAddress();
+                if(r.getReferenceType().isFlow())flowTarget=true;
                 if (r.isMemoryReference() && r.getReferenceType().isData() && !r.getReferenceType().isWrite() &&
                     p.getListing().getInstructionAt(f)!=null &&
                     p.getFunctionManager().getFunctionContaining(f)!=null &&
@@ -128,7 +131,7 @@ final class FirmwareGuidDiscovery {
             if (bounded) break;
             if (from==null) continue;
             if (matches.size()>=MAX_MATCHES) {bounded=true;break;}
-            matches.put(a,new Match(a,id,name,from,state(p,a,type)));
+            matches.put(a,new Match(a,id,name,from,flowTarget?"blocked":state(p,a,type)));
         }
         // Never mutate based on a truncated candidate plan.
         if (bounded) return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),

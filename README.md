@@ -22,13 +22,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **276 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **278 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **276 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **278 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -58,7 +58,7 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **276 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **278 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
@@ -629,7 +629,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-276 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+278 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -681,6 +681,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `artifact_stage_cancel` - Delete one internal artifact stage and all of its temporary bytes
 - `artifact_stage_finish` - Verify size/SHA-256 and commit an internal artifact stage
 - `artifact_stage_write` - Append one base64-encoded binary chunk at the exact next offset of an internal artifact stage
+- `bind_firmware_existing_section` - Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis
 - `checkin_program` - Check an open program back in to the shared Ghidra Server as a new version
 - `close_project` - Close the currently open project
 - `create_project` - Create a new Ghidra project
@@ -692,6 +693,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `inventory_firmware_container` - Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact
 - `load_program` - Load a binary file into the headless server for analysis
 - `load_program_from_project` - Load program from Ghidra project (headless)
+- `match_firmware_existing` - Preflight an exact saved firmware folder against prepared native source sections and original FileBytes
 - `open_project` - Open an existing Ghidra project (.gpr file or directory)
 - `restore_project` - Restore a Ghidra .gar archive into a fresh on-disk project at `parent_dir/project_name`
 - `server_status` - Check headless server connection status

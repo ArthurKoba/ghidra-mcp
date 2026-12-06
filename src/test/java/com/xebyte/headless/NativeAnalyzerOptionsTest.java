@@ -129,4 +129,27 @@ public class NativeAnalyzerOptionsTest {
         }
         fail("configured analyzer disappeared from catalog");
     }
+    @Test public void systemAnalyzerBundlesExcludeUserScripts() throws Exception {
+        org.junit.Assume.assumeTrue(!com.xebyte.core.SecurityConfig.getInstance().areScriptsAllowed());
+        var previous=ghidra.app.script.GhidraScriptUtil.USER_SCRIPTS_DIR;
+        var userDirectory=java.nio.file.Files.createTempDirectory("native-script-boundary-fixture-");
+        var marker=userDirectory.resolve("UntrustedFixture.java");
+        java.nio.file.Files.writeString(marker,"// fixture sentinel; never execute");
+        ghidra.app.script.GhidraScriptUtil.USER_SCRIPTS_DIR=userDirectory.toString();
+        var server=new GhidraMCPHeadlessServer();
+        try {
+            server.initializeSystemAnalyzerBundles();
+            assertNotNull(ghidra.app.script.GhidraScriptUtil.getBundleHost());
+            assertNull(ghidra.app.script.GhidraScriptUtil.findScriptByName("UntrustedFixture.java"));
+            var installed=ghidra.app.script.GhidraScriptUtil.findScriptByName("WindowsResourceReference.java");
+            assertNotNull(installed);
+            assertTrue(ghidra.app.script.GhidraScriptUtil.isSystemScript(installed));
+            assertFalse(com.xebyte.core.SecurityConfig.getInstance().areScriptsAllowed());
+        } finally {
+            server.stop();
+            ghidra.app.script.GhidraScriptUtil.USER_SCRIPTS_DIR=previous;
+            java.nio.file.Files.deleteIfExists(marker);
+            java.nio.file.Files.deleteIfExists(userDirectory);
+        }
+    }
 }
