@@ -113,19 +113,98 @@ final class FirmwareServiceEvidence {
 
     private static String guid(Program p, Address address) throws Exception {
         Data data=definedAt(p,address,"EFI_GUID");
-        if (data==null || data.getLength()!=16 || p.getLanguage().isBigEndian()
-                || !p.getMemory().getLoadedAndInitializedAddressSet().contains(data.getMinAddress(),data.getMaxAddress())) return null;
+        if(data==null || data.getLength()!=16) return null;
+        return guidBytes(p,address);
+    }
+
+    private static String guidBytes(Program p,Address address) throws Exception {
+        if(p.getLanguage().isBigEndian() ||
+            !p.getMemory().getLoadedAndInitializedAddressSet().contains(address,address.addNoWrap(15)))return null;
         byte[] bytes=new byte[16];
-        if (p.getMemory().getBytes(address,bytes)!=16) return null;
+        if(p.getMemory().getBytes(address,bytes)!=16)return null;
         ByteBuffer b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long high=Integer.toUnsignedLong(b.getInt())<<32 | (long)Short.toUnsignedInt(b.getShort())<<16 | Short.toUnsignedInt(b.getShort());
         UUID id=new UUID(high,b.order(ByteOrder.BIG_ENDIAN).getLong());
-        return id.equals(new UUID(0,0)) ? null : id.toString();
+        return id.equals(new UUID(0,0))?null:id.toString();
+    }
+
+    /** Evidence-only read of exact ABI argument data. No clearing, creation,
+     * or replacement of user/analysis listing units. Reject known writes and
+     * any decoded code or entry/flow target in the relevant range. */
+    private static boolean staticData(Program p,Address start,int size) {
+        try {
+            var block=p.getMemory().getBlock(start);
+            if(block==null || !block.isInitialized() || !block.isLoaded() || block.isOverlay() ||
+                block.isExternalBlock() || !block.contains(start.addNoWrap(size-1)) ||
+                !start.getAddressSpace().equals(p.getAddressFactory().getDefaultAddressSpace()))return false;
+            int checked=0;
+            for(int i=0;i<size;i++){
+                var a=start.addNoWrap(i);
+                if(p.getListing().getInstructionContaining(a)!=null ||
+                    p.getFunctionManager().getFunctionContaining(a)!=null ||
+                    p.getSymbolTable().isExternalEntryPoint(a))return false;
+                var refs=p.getReferenceManager().getReferencesTo(a);
+                while(refs.hasNext()){
+                    if(++checked>4096)return false;
+                    var r=refs.next();
+                    if(r.getReferenceType().isWrite() || r.getReferenceType().isFlow())return false;
+                }
+            }
+            return true;
+        }catch(Exception e){return false;}
+    }
+
+    private static long scalarAt(Program p,Address address,int size) throws Exception {
+        byte[] bytes=new byte[size];
+        if(p.getMemory().getBytes(address,bytes)!=size)throw new IllegalStateException("Native ABI argument bytes incomplete");
+        var b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        return size==4?Integer.toUnsignedLong(b.getInt()):b.getLong();
+    }
+
+    private static Address staticPointer(Program p,Address slot,int size) throws Exception {
+        long value=scalarAt(p,slot,size);
+        if(value==0)return null;
+        var address=p.getAddressFactory().getDefaultAddressSpace().getAddress(value);
+        if(!p.getMemory().getLoadedAndInitializedAddressSet().contains(address))return null;
+        // A native reference, when present, must agree with the mapped bytes.
+        for(var ref:p.getReferenceManager().getReferencesFrom(slot)){
+            if(ref.isMemoryReference() && ref.getReferenceType().isData() &&
+                !address.equals(ref.getToAddress()))return null;
+        }
+        return address;
+    }
+
+    record StaticDescriptor(Address address,Address guid,Address interfaceAddress) {}
+    /** PI InstallPpi takes a terminated list, not necessarily a single entry.
+     * A null interface can publish a marker GUID, never a method target.
+     * Do not retain a valid prefix of an invalid or unterminated list. */
+    static List<StaticDescriptor> nativeDescriptors(Program p,Address address) throws Exception {
+        int n=p.getDefaultPointerSize();
+        if((n!=4 && n!=8) || p.getLanguage().isBigEndian())return List.of();
+        var rows=new ArrayList<StaticDescriptor>();
+        for(int i=0;i<16;i++){
+            Address descriptor=address.addNoWrap((long)i*3*n);
+            if(!staticData(p,descriptor,3*n))return List.of();
+            long flags=scalarAt(p,descriptor,n);
+            if((flags&~0x80000011L)!=0 || (flags&0x10)==0)return List.of();
+            Address g=staticPointer(p,descriptor.addNoWrap(n),n);
+            Address slot=descriptor.addNoWrap(2*n);
+            long rawInterface=scalarAt(p,slot,n);
+            Address iface=rawInterface==0?null:staticPointer(p,slot,n);
+            if(g==null || (rawInterface!=0 && iface==null) ||
+                !staticData(p,g,16) || guidBytes(p,g)==null)return List.of();
+            if(rawInterface==0)for(var ref:p.getReferenceManager().getReferencesFrom(slot)){
+                if(ref.isMemoryReference() && ref.getReferenceType().isData())return List.of();
+            }
+            rows.add(new StaticDescriptor(descriptor,g,iface));
+            if((flags&0x80000000L)!=0)return List.copyOf(rows);
+        }
+        return List.of();
     }
 
     private static Data field(Data descriptor,String name) {
         Data match=null;
-        if (descriptor.getNumComponents()>64) return null;
+        if (descriptor==null || descriptor.getNumComponents()>64) return null;
         for (int i=0;i<descriptor.getNumComponents();i++) {
             Data field=descriptor.getComponent(i);
             if (field!=null && name.equals(field.getFieldName())) {
@@ -352,6 +431,24 @@ final class FirmwareServiceEvidence {
         return new TypedSignature(name,def,"native_typed_indirect_call");
     }
 
+    private static boolean canonicalPeiService(Program p,TypedSignature signature) {
+        if(!"native_typed_indirect_call".equals(signature.evidence()) ||
+            !(signature.signature() instanceof FunctionDefinition actual))return false;
+        String slot=switch(signature.name()) {
+            case "EFI_PEI_INSTALL_PPI" -> "InstallPpi";
+            case "EFI_PEI_LOCATE_PPI" -> "LocatePpi";
+            default -> null;
+        };
+        if(slot==null)return false;
+        DataType type=p.getDataTypeManager().getDataType("/PiPeiCis.h/EFI_PEI_SERVICES");
+        if(!(unwrap(type) instanceof Structure table))return false;
+        for(var component:table.getDefinedComponents())if(slot.equals(component.getFieldName())){
+            FunctionDefinition expected=method(component.getDataType());
+            return expected!=null && expected.getName().equals(actual.getName()) && expected.isEquivalent(actual);
+        }
+        return false;
+    }
+
     private static Map<String,Object> address(Program p, Address a) {
         var result=new LinkedHashMap<>(ServiceUtils.addressToJson(a,p));
         result.put("address_space",a.getAddressSpace().getName());
@@ -360,30 +457,64 @@ final class FirmwareServiceEvidence {
         return result;
     }
 
-    private static Map<String,Object> observation(Program p,Function caller,PcodeOp op) throws Exception {
-        if (op.getOpcode()!=PcodeOp.CALL && op.getOpcode()!=PcodeOp.CALLIND) return null;
+    private static List<Map<String,Object>> observations(Program p,Function caller,PcodeOp op,
+            Map<String,Integer> diagnostics,boolean verifiedPei) throws Exception {
+        if (op.getOpcode()!=PcodeOp.CALL && op.getOpcode()!=PcodeOp.CALLIND) return List.of();
         TypedSignature signature=signature(p,op);
-        if (signature==null) return null;
+        if (signature==null) {diagnostics.merge("unsupported_or_untyped_call",1,Integer::sum);return List.of();}
+        diagnostics.merge("typed_"+signature.name(),1,Integer::sum);
         Service service=SERVICES.get(signature.name());
         var args=signature.signature().getArguments();
         if (signature.signature().hasVarArgs() || args.length!=service.arity() || op.getNumInputs()!=service.arity()+1
-                || !pointerTo(args[service.argument()].getDataType(),service.descriptor()?"EFI_PEI_PPI_DESCRIPTOR":"EFI_GUID"))
-            return null;
+                || !pointerTo(args[service.argument()].getDataType(),service.descriptor()?"EFI_PEI_PPI_DESCRIPTOR":"EFI_GUID")) {
+            diagnostics.merge("signature_or_arity_mismatch",1,Integer::sum);return List.of();
+        }
         Address call=op.getSeqnum().getTarget();
         var instruction=p.getListing().getInstructionAt(call);
-        if (instruction==null || !instruction.getFlowType().isCall() || !caller.getBody().contains(call)) return null;
+        if (instruction==null || !instruction.getFlowType().isCall() || !caller.getBody().contains(call)) {
+            diagnostics.merge("native_call_unverified",1,Integer::sum);return List.of();
+        }
         Address argument=constantAddress(p,op.getInput(service.argument()+1));
-        if (argument==null) return null;
+        if (argument==null) {diagnostics.merge("argument_address_unresolved",1,Integer::sum);return List.of();}
+        boolean nativePei=verifiedPei && canonicalPeiService(p,signature);
+        if(verifiedPei && !nativePei)diagnostics.merge("canonical_service_signature_unverified",1,Integer::sum);
+        if(nativePei && service.descriptor()){
+            var descriptors=nativeDescriptors(p,argument);
+            if(!descriptors.isEmpty()){
+                var result=new ArrayList<Map<String,Object>>();
+                for(int i=0;i<descriptors.size();i++){
+                    var d=descriptors.get(i);
+                    var row=serviceRow(p,caller,op,signature,service,argument,d.guid(),guidBytes(p,d.guid()),
+                        definedAt(p,d.guid(),"EFI_GUID")!=null?"native_defined_efi_guid":"native_abi_guid_argument_bytes");
+                    row.put("descriptor",address(p,d.address()));
+                    row.put("descriptor_index",i);
+                    row.put("descriptor_count",descriptors.size());
+                    row.put("descriptor_evidence_kind","native_abi_initialized_descriptor");
+                    row.put("interface_state",d.interfaceAddress()==null?"null_marker":"mapped");
+                    addReferencedPublication(p,row,d.interfaceAddress());
+                    result.add(row);
+                }
+                return result;
+            }
+            // A canonical, statically addressed descriptor list must be
+            // verified in full. Do not substitute an isolated typed prefix.
+            diagnostics.merge("descriptor_unresolved",1,Integer::sum);
+            return List.of();
+        }
+
         Address guidAddress=service.descriptor()?descriptorGuid(p,argument):argument;
-        if (guidAddress==null) return null;
+        if(guidAddress==null) {diagnostics.merge("descriptor_unresolved",1,Integer::sum);return List.of();}
         String id=guid(p,guidAddress);
-        if (id==null) return null;
-        var row=JsonHelper.mapOf("kind","typed_static_service_call","evidence_kind",signature.evidence(),
-                "service",signature.name(),"family",service.family(),"role",service.role(),
-                "guid",id,"call",address(p,call),"caller",address(p,caller.getEntryPoint()),
-                "guid_address",address(p,guidAddress),"argument",address(p,argument),
-                "signature",signature.signature().getPrototypeString(),"runtime_success_verified",false);
-        if (service.descriptor()) row.put("descriptor",address(p,argument));
+        String guidEvidence="native_defined_efi_guid";
+        if(id==null && nativePei && staticData(p,guidAddress,16)) {
+            id=guidBytes(p,guidAddress);guidEvidence="native_abi_guid_argument_bytes";
+        }
+        if(id==null) {diagnostics.merge("guid_unresolved",1,Integer::sum);return List.of();}
+        var row=serviceRow(p,caller,op,signature,service,argument,guidAddress,id,guidEvidence);
+        if(service.descriptor()) {
+            row.put("descriptor",address(p,argument));
+            row.put("descriptor_evidence_kind","native_defined_descriptor");
+        }
         Address published=null,output=null;
         if ("EFI_PEI_INSTALL_PPI".equals(signature.name()))
             published=pointerValue(field(definedAt(p,argument,"EFI_PEI_PPI_DESCRIPTOR"),"Ppi"));
@@ -392,15 +523,111 @@ final class FirmwareServiceEvidence {
             published=constantAddress(p,op.getInput(4));
         else if ("EFI_PEI_LOCATE_PPI".equals(signature.name())) output=constantAddress(p,op.getInput(5));
         else if ("EFI_LOCATE_PROTOCOL".equals(signature.name())) output=constantAddress(p,op.getInput(3));
-        if(published!=null) {
-            var table=publication(p,published);
-            if(table!=null) row.put("interface_publication",table);
-        }
+        addPublication(p,row,published);
         if(output!=null) {
             var uses=interfaceUses(p,caller,op,output);
             if(!uses.isEmpty()) row.put("interface_uses",uses);
         }
-        return row;
+        return List.of(row);
+    }
+
+    private static Map<String,Object> serviceRow(Program p,Function caller,PcodeOp op,
+            TypedSignature signature,Service service,Address argument,Address guidAddress,String id,String evidence) {
+        return JsonHelper.mapOf("kind","typed_static_service_call","evidence_kind",signature.evidence(),
+                "service",signature.name(),"family",service.family(),"role",service.role(),
+                "guid",id,"call",address(p,op.getSeqnum().getTarget()),"caller",address(p,caller.getEntryPoint()),
+                "guid_address",address(p,guidAddress),"argument",address(p,argument),
+                "signature",signature.signature().getPrototypeString(),"guid_evidence_kind",evidence,
+                "runtime_success_verified",false);
+    }
+
+    /** A run of already-defined native pointer data, each with a matching
+     * DATA reference and an existing function entry. Adjacent runs can
+     * overlap: this is not an assertion of the interface structure extent.
+     * Never create a reference, disassemble, or overwrite a signature. */
+    static List<Map<String,Object>> referencedPointerRun(Program p,Address start) throws Exception {
+        int n=p.getDefaultPointerSize();
+        if(n!=4 && n!=8)return List.of();
+        var rows=new ArrayList<Map<String,Object>>();
+        for(int i=0;i<64;i++){
+            Address at=start.addNoWrap((long)i*n);
+            if(!staticData(p,at,n))break;
+            var data=p.getListing().getDefinedDataAt(at);
+            if(data==null || data.getLength()!=n)break;
+            Address target=pointerValue(data);
+            if(target==null || !target.equals(staticPointer(p,at,n)))break;
+            var f=p.getFunctionManager().getFunctionAt(target);
+            var block=p.getMemory().getBlock(target);
+            if(f==null || f.isExternal() || block==null || !block.isLoaded() ||
+                !block.isInitialized() || !block.isExecute() || block.isOverlay() ||
+                p.getListing().getInstructionAt(target)==null)break;
+            // The enclosing observation already retains the native program
+            // identity, image base and address space. Encode only same-space
+            // RVAs here, so overlapping pointer runs stay inside row bounds.
+            Address base=p.getImageBase();
+            if(!at.getAddressSpace().equals(base.getAddressSpace()) ||
+                !target.getAddressSpace().equals(base.getAddressSpace()) ||
+                at.compareTo(base)<0 || target.compareTo(base)<0)break;
+            rows.add(JsonHelper.mapOf("slot_rva",Long.toUnsignedString(at.subtract(base),16),
+                "target_rva",Long.toUnsignedString(target.subtract(base),16)));
+        }
+        return List.copyOf(rows);
+    }
+
+    /** Exact public standard contracts, not board-specific addresses.
+     * The installed archive supplies the declaration/layout; the observed
+     * data refs independently supply mapped target identities. In particular
+     * an archive's unknown calling convention is not a verified target ABI. */
+    private static Map<String,Object> standardPcdContract(Program p,String guid,
+            List<Map<String,Object>> run) throws Exception {
+        String path=switch(guid){
+            case "06e81c58-4ad7-44bc-8390-f10265f72480" -> "/Pcd.h/PCD_PPI";
+            case "01f34d25-4de2-23ad-3ff3-36353ff323f1" -> "/PiPcd.h/EFI_PEI_PCD_PPI";
+            default -> null;
+        };
+        if(path==null || run.isEmpty())return null;
+        int n=p.getDefaultPointerSize();
+        if(n!=4 && n!=8)return null;
+        var archiveFile=ghidra.framework.Application.getModuleDataFile(
+            "ghidra-firmware-utils",n==4?"uefi_ia32.gdt":"uefi_x64.gdt");
+        try(var archive=ghidra.program.model.data.FileDataTypeManager.openFileArchive(archiveFile,false)){
+            var type=archive.getDataType(path);
+            if(!(unwrap(type) instanceof Structure structure))return null;
+            var components=structure.getDefinedComponents();
+            if(components.length==0 || components.length>64 ||
+                structure.getLength()!=components.length*n || run.size()<components.length)return null;
+            var methods=new ArrayList<Map<String,Object>>();
+            for(int i=0;i<components.length;i++){
+                var c=components[i];
+                FunctionDefinition definition=method(c.getDataType());
+                if(c.getOffset()!=i*n || c.getLength()!=n || c.getFieldName()==null ||
+                    definition==null)return null;
+                methods.add(JsonHelper.mapOf("slot_offset",c.getOffset(),"field",c.getFieldName(),
+                    "declaration",definition.getPathName()));
+            }
+            return JsonHelper.mapOf("archive_type",path,"size",structure.getLength(),
+                "methods",methods,"target_abi_verified",false);
+        }
+    }
+
+    private static void addPublication(Program p,Map<String,Object> row,Address published) {
+        if(published!=null) {
+            row.put("interface_address",address(p,published));
+            var table=publication(p,published);
+            if(table!=null)row.put("interface_publication",table);
+        }
+    }
+
+    private static void addReferencedPublication(Program p,Map<String,Object> row,Address published) throws Exception {
+        addPublication(p,row,published);
+        if(published==null)return;
+        var run=referencedPointerRun(p,published);
+        if(run.isEmpty())return;
+        var standard=standardPcdContract(p,(String)row.get("guid"),run);
+        row.put("referenced_pointer_run",JsonHelper.mapOf("kind","native_defined_pointer_data_run",
+            "slots",run,"bounded",run.size()==64,"interface_extent_verified",false,
+            "target_abi_verified",false,"resolved_call",false));
+        if(standard!=null)row.put("standard_interface_contract",standard);
     }
 
     private static boolean hasRelevantCall(Program p,Function f,int[] budget) {
@@ -431,12 +658,37 @@ final class FirmwareServiceEvidence {
         for (var item:rows.entrySet()) {
             byte[] data=item.getValue().getBytes(StandardCharsets.UTF_8);
             bytes=Math.addExact(bytes,data.length);
-            if (data.length>MAX_RECORD_BYTES || bytes>MAX_BYTES || ++count>MAX_ROWS)
+            count=Math.addExact(count,logicalRows(item.getValue()).size());
+            if (data.length>MAX_RECORD_BYTES || bytes>MAX_BYTES || count>MAX_ROWS)
                 throw new IllegalArgumentException("Static service evidence output bound exceeded");
             hash.update(item.getKey().toString().getBytes(StandardCharsets.UTF_8));
             hash.update((byte)0);hash.update(data);hash.update((byte)0);
         }
         return new Snapshot(rows,count,HexFormat.of().formatHex(hash.digest()));
+    }
+
+    private static List<Map<String,Object>> logicalRows(String text) {
+        var row=JsonHelper.parseJson(text);
+        if("typed_static_service_call".equals(row.get("kind")))return List.of(row);
+        if(!"typed_static_service_call_list".equals(row.get("kind")) ||
+            !(row.get("observations") instanceof List<?> entries) || entries.size()<2 || entries.size()>16)
+            throw new IllegalStateException("Invalid multi-descriptor native evidence row");
+        var result=new ArrayList<Map<String,Object>>();
+        Object firstCall=null;
+        for(int i=0;i<entries.size();i++){
+            if(!(entries.get(i) instanceof Map<?,?> raw))throw new IllegalStateException("Invalid descriptor observation");
+            var item=JsonHelper.parseJson(JsonHelper.toJson(raw));
+            if(!"typed_static_service_call".equals(item.get("kind")) ||
+                !"EFI_PEI_INSTALL_PPI".equals(item.get("service")) ||
+                !(item.get("descriptor_index") instanceof Number index) || index.intValue()!=i ||
+                !(item.get("descriptor_count") instanceof Number count) || count.intValue()!=entries.size() ||
+                !java.util.Objects.equals(row.get("program_identity"),item.get("program_identity")) ||
+                !(item.get("call") instanceof Map<?,?>) ||
+                (firstCall!=null && !firstCall.equals(item.get("call"))))
+                throw new IllegalStateException("Inconsistent multi-descriptor native evidence");
+            firstCall=item.get("call");result.add(item);
+        }
+        return result;
     }
 
     static Snapshot read(Program p,String scope,String expectedDigest) throws Exception {
@@ -469,6 +721,10 @@ final class FirmwareServiceEvidence {
         var identity=FirmwareGuidRelations.identity(p);
         Map<Address,String> rows=new TreeMap<>();
         int[] scanned={0};
+        Map<String,Integer> diagnostics=new TreeMap<>();
+        var entry=FirmwareUefiTypes.run(p,true);
+        boolean verifiedPei=entry.get("complete")==Boolean.TRUE && entry.get("evidence") instanceof Map<?,?> e &&
+            java.util.Set.of("PEI","PEI_CORE").contains(e.get("phase"));
         int decompiled=0,failures=0;
         boolean bounded=false;
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
@@ -490,11 +746,13 @@ final class FirmwareServiceEvidence {
                 while(ops.hasNext()) {
                     if (++scanned[0]>MAX_ITEMS || System.nanoTime()-deadline>=0) {bounded=true;break;}
                     PcodeOp op=ops.next();
-                    Map<String,Object> row=observation(p,f,op);
-                    if (row==null) continue;
+                    var observations=observations(p,f,op,diagnostics,verifiedPei);
+                    if(observations.isEmpty())continue;
                     Address call=op.getSeqnum().getTarget();
-                    row.put("program_identity",identity);
-                    String text=JsonHelper.toJson(row);
+                    for(var row:observations)row.put("program_identity",identity);
+                    String text=JsonHelper.toJson(observations.size()==1?observations.getFirst():
+                        JsonHelper.mapOf("kind","typed_static_service_call_list","program_identity",identity,
+                            "observations",observations));
                     String old=rows.putIfAbsent(call,text);
                     if (old!=null && !old.equals(text))
                         throw new IllegalStateException("Ambiguous typed service call at one native instruction");
@@ -519,7 +777,7 @@ final class FirmwareServiceEvidence {
         }
         return JsonHelper.mapOf("success",true,"program_identity",identity,"scope_sha256",scope,
             "dry_run",dryRun,"complete",complete,"bounded",bounded,"decompile_failures",failures,
-            "decompiled_functions",decompiled,"observation_count",next.count(),"evidence_sha256",next.digest(),
+            "decompiled_functions",decompiled,"diagnostics",diagnostics,"observation_count",next.count(),"evidence_sha256",next.digest(),
             "changed",changed,"persisted",!dryRun&&complete,
             "kind","typed_static_service_call","runtime_success_verified",false);
     }
@@ -528,10 +786,11 @@ final class FirmwareServiceEvidence {
         List<Map<String,Object>> rows=new ArrayList<>();
         var identity=FirmwareGuidRelations.identity(p);
         for(String row:read(p,scope,digest).rows().values()) {
-            var decoded=JsonHelper.parseJson(row);
-            if (!"typed_static_service_call".equals(decoded.get("kind")) || !identity.equals(decoded.get("program_identity")))
-                throw new IllegalStateException("Static service evidence identity changed");
-            rows.add(decoded);
+            for(var decoded:logicalRows(row)) {
+                if(!"typed_static_service_call".equals(decoded.get("kind")) || !identity.equals(decoded.get("program_identity")))
+                    throw new IllegalStateException("Static service evidence identity changed");
+                rows.add(decoded);
+            }
         }
         return rows;
     }

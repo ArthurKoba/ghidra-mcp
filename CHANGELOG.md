@@ -30,6 +30,10 @@ Complete version history for the Ghidra MCP Server project.
 - Refine native DEFAULT primitive pointer placeholders in verified firmware entry signatures while preserving protected signatures. Recognize referenced known GUID data in initialized executable sections only where it does not overlap native code, defined data, function bodies or entry/flow targets.
 - Initialize installed system analyzer script bundles in the headless adapter when caller script execution is disabled; exclude user script sources and retain all existing script authorization checks.
 
+- Prove restricted IA32 PEI Services accessors with bounded native instruction dataflow, returning-pointer ABI checks, and protected-signature handling.
+- Accept complete terminating InstallPpi descriptor lists, including marker PPIs, and persist distinct typed static observations for one call. Record unresolved call/descriptor diagnostics without claiming runtime success.
+- Persist bounded referenced pointer-data runs to existing native function entries as compact program-relative evidence. Match public PCD/PI PCD archive declarations separately from adjacent pointer data, without claiming verified interface extent, target ABI, or resolved CALLs.
+
 ## Headless engine persistence and analyzer options (source candidate)
 
 - Save changed programs before headless close when requested; preserve the open handle if saving fails.

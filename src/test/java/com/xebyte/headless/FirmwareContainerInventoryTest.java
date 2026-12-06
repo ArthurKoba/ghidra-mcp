@@ -594,4 +594,65 @@ public class FirmwareContainerInventoryTest {
             assertEquals(1,legacy.getFiles().length);
         }finally{owner.closeProject();}
     }
+    /** Synthetic IA32 PEIM with a stock PI accessor and a two-entry
+     * terminating InstallPpi descriptor list, including a marker. */
+    @Test public void nativePeiAccessorAndDescriptorListSurviveSavedReadback() throws Exception {
+        initializeGhidra();
+        byte[] exe=pe32Fixture();
+        var b=ByteBuffer.wrap(exe).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(0x98+0xe0+8,0x200);
+        byte[] entry=HexFormat.of().parseHex("e83b0000008b10688010400050ff521883c40831c0c3");
+        byte[] accessor=HexFormat.of().parseHex("5589e583ec0c8d45f48945fc8b45fc0f01088b45f68b40fcc9c3");
+        System.arraycopy(entry,0,exe,0x200,entry.length);
+        System.arraycopy(accessor,0,exe,0x240,accessor.length);
+        b.putInt(0x280,0x10).putInt(0x284,0x4010b0).putInt(0x288,0);
+        b.putInt(0x28c,0x80000010).putInt(0x290,0x4010c0).putInt(0x294,0x4010d0);
+        System.arraycopy(HexFormat.of().parseHex("61dfe48bca93d211aa0d00e098032b8c"),0,exe,0x2b0,16);
+        System.arraycopy(HexFormat.of().parseHex("78563412341234121234123456789abc"),0,exe,0x2c0,16);
+        byte[] image=fixture(exe);
+        File file=temp.newFile("pei-accessor-list.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"native-pei-list"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),snapshot);
+            String path=(String)imported.get("path");
+            var threading=new DirectThreadingStrategy();var service=new AnalysisService(owner,threading,null);
+            Program p=owner.openProgramFromProject(path);assertNotNull(p);
+            var analysis=JsonHelper.parseJson(service.runAnalysis(p.getName()).toJson());
+            assertEquals(analysis.toString(),true,analysis.get("success"));
+            var typing=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            assertEquals(typing.toString(),true,typing.get("complete"));
+            var getter=p.getFunctionManager().getFunctionAt(p.getImageBase().add(0x1040));
+            assertNotNull(getter);
+            var preview=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,true).toJson());
+            assertEquals(preview.toString(),1,((Number)preview.get("accessor_count")).intValue());
+            assertEquals(0,((Number)preview.get("created_count")).intValue());
+            var typed=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,false).toJson());
+            assertEquals(typed.toString(),1,((Number)typed.get("accessor_created_count")).intValue());
+            assertEquals("__cdecl",getter.getCallingConventionName());
+            var scope="a".repeat(64);
+            var evidence=JsonHelper.parseJson(service.analyzeFirmwareServices(path,scope,false).toJson());
+            assertEquals(evidence.toString(),true,evidence.get("complete"));
+            assertEquals(evidence.toString(),2,((Number)evidence.get("observation_count")).intValue());
+            String digest=(String)evidence.get("evidence_sha256");
+            var records=JsonHelper.parseJson(service.getFirmwareServiceEvidence(path,scope,digest).toJson());
+            assertEquals(2,((List<?>)records.get("records")).size());
+            assertTrue(records.toString(),records.toString().contains("null_marker"));
+            assertTrue(records.toString(),records.toString().contains("native_abi_initialized_descriptor"));
+            p.getDomainFile().save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            p=owner.openProgramFromProject(path);assertNotNull(p);
+            var check=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,true).toJson());
+            assertEquals(typed.get("evidence_sha256"),check.get("evidence_sha256"));
+            assertEquals(typed.toString(),true,check.get("complete"));
+            var readback=JsonHelper.parseJson(service.getFirmwareServiceEvidence(path,scope,digest).toJson());
+            assertEquals(records.get("records"),readback.get("records"));
+            var repeat=JsonHelper.parseJson(service.analyzeFirmwareServices(path,scope,false).toJson());
+            assertEquals(digest,repeat.get("evidence_sha256"));
+            assertEquals(false,repeat.get("changed"));
+        }finally{owner.closeProject();}
+    }
 }

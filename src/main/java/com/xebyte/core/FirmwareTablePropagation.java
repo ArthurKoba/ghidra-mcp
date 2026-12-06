@@ -139,6 +139,11 @@ final class FirmwareTablePropagation {
             return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
                 "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Verified UEFI entry required");
         var e=(Map<?,?>)entry.get("evidence");
+        var accessors=FirmwarePeiAccessor.run(p,e,verifyOnly);
+        if(accessors.bounded())
+            return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
+                "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Native accessor proof budget reached");
+
         Address address=p.getAddressFactory().getAddressSpace((String)e.get("entry_space"))
             .getAddress((String)e.get("entry"));
         Function function=p.getFunctionManager().getFunctionAt(address);
@@ -149,15 +154,19 @@ final class FirmwareTablePropagation {
             decompiler.toggleCCode(false);
             if(!decompiler.openProgram(p)) throw new IllegalStateException("Native decompiler initialization failed");
             var result=decompiler.decompileFunction(function,10,TaskMonitor.DUMMY);
-            if(!result.decompileCompleted() || result.getHighFunction()==null)
+            if(!result.decompileCompleted() || result.getHighFunction()==null) {
+                if(accessors.created()>0) throw new IllegalStateException("Native entry decompilation incomplete after accessor refinement");
                 return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
                     "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Native entry decompilation incomplete");
+            }
             var ops=result.getHighFunction().getPcodeOps();
             int scanned=0;
             while(ops.hasNext()) {
-                if(++scanned>MAX_OPS || slots.size()>MAX_TARGETS)
+                if(++scanned>MAX_OPS || slots.size()+accessors.evidence().size()>MAX_TARGETS) {
+                    if(accessors.created()>0)throw new IllegalStateException("Propagation budget reached after accessor refinement");
                     return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
                         "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Native propagation budget reached");
+                }
                 var op=ops.next();
                 if(op.getParent()==null) continue;
                 Address to=destination(p,op);
@@ -171,12 +180,15 @@ final class FirmwareTablePropagation {
                 if(origin==null) {conflicts.add(to);continue;}
                 var candidate=new Slot(to,op.getSeqnum().getTarget(),origin);
                 if(slots.putIfAbsent(to,candidate)!=null) conflicts.add(to);
-                if(slots.size()>MAX_TARGETS) return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
+                if(slots.size()+accessors.evidence().size()>MAX_TARGETS) {
+                    if(accessors.created()>0)throw new IllegalStateException("Propagation budget reached after accessor refinement");
+                    return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
                     "verify_only",verifyOnly,"complete",false,"changed",false,"reason","Native propagation budget reached");
+                }
             }
         } finally {decompiler.dispose();}
-        int changed=0,typed=0,blocked=0,eligible=0;
-        var evidence=new ArrayList<Map<String,Object>>();
+        int changed=accessors.created(),typed=accessors.typed(),blocked=accessors.blocked(),eligible=accessors.eligible();
+        var evidence=new ArrayList<Map<String,Object>>(accessors.evidence());
         for(var s:slots.values()) {
             String state=conflicts.contains(s.address())?"blocked":slotState(p,s);
             if("eligible".equals(state) && !verifyOnly) {
@@ -193,7 +205,8 @@ final class FirmwareTablePropagation {
         return JsonHelper.mapOf("success",true,"program",p.getName(),"path",p.getDomainFile().getPathname(),
             "verify_only",verifyOnly,"complete",blocked==0 && eligible==0,"changed",changed>0,
             "created_count",changed,"typed_count",typed,"blocked_count",blocked,"eligible_count",eligible,
-            "candidate_count",slots.size(),"evidence_sha256",digest,"evidence_kind","native_entry_ssa_table_pointer",
+            "candidate_count",slots.size()+accessors.evidence().size(),"accessor_count",accessors.evidence().size(),
+            "accessor_created_count",accessors.created(),"evidence_sha256",digest,"evidence_kind","native_entry_ssa_table_pointer",
             "runtime_verified",false,"samples",evidence.subList(0,Math.min(16,evidence.size())));
     }
     private FirmwareTablePropagation(){}
