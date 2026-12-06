@@ -6,6 +6,7 @@ Complete version history for the Ghidra MCP Server project.
 
 ## Evidence-based recovery and candidate GUID relations (source candidate)
 
+- Preserve typed interface methods constructed by concrete native pointer stores in the publication basic block; reject clobbered, partial or ABI-incompatible tables and retain the write witness in cross-program candidates. Include typed HandleProtocol/OpenProtocol output uses. No runtime CALL XREF claim.
 - Explain uninitialized and unmapped native reads using the exact address space and block; never manufacture bytes for unbacked DSP data.
 - Add explicitly requested native compact PE32 mapping recovery for exactly matched existing firmware programs. Restore verified original bytes in place, keep block identity and annotations, invalidate stale analyzed state, and verify saved readback; reject unsupported or protected layouts.
 - Build the native compact-PE parser repair against Ghidra 12.1.3, retaining only verified sub-512-byte raw section offsets and requiring a headless parser/loader smoke before releasing the image. Existing saved programs are not silently remapped.

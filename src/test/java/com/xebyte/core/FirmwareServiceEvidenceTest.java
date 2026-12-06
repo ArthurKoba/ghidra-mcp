@@ -111,6 +111,11 @@ public class FirmwareServiceEvidenceTest {
         } finally {project.close();}
     }
     private void saveInterfaceFixture(GhidraProject project,String name,boolean producer) throws Exception {
+        saveInterfaceFixture(project,name,producer,0);
+    }
+
+    // construction=1: assigned method; construction=2: subsequent null write.
+    private void saveInterfaceFixture(GhidraProject project,String name,boolean producer,int construction) throws Exception {
         var builder=new ProgramBuilder(name,ProgramBuilder._X64,"windows",null);
         try {
             Program p=builder.getProgram();
@@ -120,6 +125,13 @@ public class FirmwareServiceEvidenceTest {
             builder.withTransaction(()->p.getMemory().getBlock(".text").setExecute(true));
             String code=producer?"48 83 ec 28 31 c9 ba 40 10 00 00 e8 f0 00 00 00 48 83 c4 28 c3":
                 "48 83 ec 38 31 c9 ba 00 10 00 00 45 31 c0 45 31 c9 48 c7 44 24 20 00 11 00 00 e8 e1 00 00 00 48 8b 04 25 00 11 00 00 ff 10 48 83 c4 38 c3";
+            if(producer && construction!=0){
+                builder.withTransaction(()->p.getMemory().getBlock(".data").setWrite(true));
+                String writes="48 c7 04 25 80 10 00 00 00 22 00 00 ";
+                if(construction==2)writes+="48 c7 04 25 80 10 00 00 00 00 00 00 ";
+                code="48 83 ec 28 "+writes+"31 c9 ba 40 10 00 00 e8 "+
+                    (construction==1?"e4":"d8")+" 00 00 00 48 83 c4 28 c3";
+            }
             builder.setBytes("0x2000",code);
             builder.setBytes("0x2100","31 c0 c3");
             builder.setBytes("0x2200","31 c0 c3");
@@ -128,7 +140,7 @@ public class FirmwareServiceEvidenceTest {
             builder.disassemble("0x2000",code.split(" ").length);builder.createFunction("0x2000");
             if(producer) {
                 builder.setBytes("0x1040","10 00 00 80 00 00 00 00 00 10 00 00 00 00 00 00 80 10 00 00 00 00 00 00");
-                builder.setBytes("0x1080","00 22 00 00 00 00 00 00");
+                builder.setBytes("0x1080",construction==1?"00 00 00 00 00 00 00 00":"00 22 00 00 00 00 00 00");
             }
             var threading=new com.xebyte.headless.DirectThreadingStrategy();
             threading.executeWrite(p,"synthetic native interface types",()->{
@@ -149,7 +161,8 @@ public class FirmwareServiceEvidenceTest {
                 if(producer) {
                     p.getListing().createData(builder.addr("0x1040"),desc);
                     p.getListing().createData(builder.addr("0x1080"),resolved);
-                    for(String[] pair:new String[][]{{"0x1048","0x1000"},{"0x1050","0x1080"},{"0x1080","0x2200"}})
+                    for(String[] pair:construction!=1?new String[][]{{"0x1048","0x1000"},{"0x1050","0x1080"},{"0x1080","0x2200"}}:
+                        new String[][]{{"0x1048","0x1000"},{"0x1050","0x1080"}})
                         p.getReferenceManager().addMemoryReference(builder.addr(pair[0]),builder.addr(pair[1]),
                             ghidra.program.model.symbol.RefType.DATA,SourceType.USER_DEFINED,0);
                     var method=p.getFunctionManager().getFunctionAt(builder.addr("0x2200"));
@@ -176,6 +189,56 @@ public class FirmwareServiceEvidenceTest {
             project.getRootFolder().createFile(name,p,TaskMonitor.DUMMY);
         } finally {builder.dispose();}
     }
+    @Test public void constructedMethodPublicationLinksWithoutChangingNativeBytes() throws Exception {
+        String root=temp.getRoot().getAbsolutePath();
+        GhidraProject project=GhidraProject.createProject(root,"constructed-interface",false);
+        project.setDeleteOnClose(false);
+        try {
+            saveInterfaceFixture(project,"consumer.efi",false);
+            saveInterfaceFixture(project,"producer.efi",true,1);
+            saveInterfaceFixture(project,"clobbered.efi",true,2);
+        } finally {project.close();}
+        project=GhidraProject.openProject(root,"constructed-interface");
+        String digest;
+        try {
+            Program a=project.openProgram("/","consumer.efi",false);
+            Program b=project.openProgram("/","producer.efi",false);
+            Program c=project.openProgram("/","clobbered.efi",false);
+            var threading=new com.xebyte.headless.DirectThreadingStrategy();
+            var ca=threading.executeWrite(a,"consumer evidence",()->FirmwareServiceEvidence.analyze(a,SCOPE,false));
+            var pb=threading.executeWrite(b,"constructed publication",()->FirmwareServiceEvidence.analyze(b,SCOPE,false));
+            var pc=threading.executeWrite(c,"clobbered publication",()->FirmwareServiceEvidence.analyze(c,SCOPE,false));
+            String ah=(String)ca.get("evidence_sha256"),bh=(String)pb.get("evidence_sha256"),ch=(String)pc.get("evidence_sha256");
+            assertEquals(pb.toString(),1,pb.get("observation_count"));
+            var prod=FirmwareServiceEvidence.records(b,SCOPE,bh).getFirst();
+            assertTrue(prod.toString(),prod.containsKey("interface_publication"));
+            assertTrue(prod.toString(),prod.toString().contains("typed_constructed_interface_table"));
+            assertTrue(prod.toString(),prod.toString().contains("native_same_block_pointer_store"));
+            assertEquals(0,b.getMemory().getLong(b.getAddressFactory().getDefaultAddressSpace().getAddress(0x1080)));
+            // The clobbered fixture starts with a seemingly valid static
+            // pointer. Neither the old bytes nor the earlier store may be
+            // substituted for the actual overwritten publication value.
+            assertEquals(0x2200,c.getMemory().getLong(c.getAddressFactory().getDefaultAddressSpace().getAddress(0x1080)));
+            assertFalse(FirmwareServiceEvidence.records(c,SCOPE,ch).getFirst().containsKey("interface_publication"));
+            var linked=threading.executeWrite(a,"constructed interface method",()->FirmwareGuidRelations.linkServices(a,b,SCOPE,ah,bh,false));
+            assertEquals(linked.toString(),1,linked.get("interface_candidate_count"));
+            assertEquals(0,linked.get("resolved_calls"));
+            assertEquals(0,FirmwareGuidRelations.linkServices(a,c,SCOPE,ah,ch,true).get("interface_candidate_count"));
+            digest=(String)linked.get("relation_sha256");
+            project.save(a);project.save(b);project.save(c);
+        }finally{project.close();}
+        project=GhidraProject.openProject(root,"constructed-interface");
+        try {
+            Program a=project.openProgram("/","consumer.efi",false),b=project.openProgram("/","producer.efi",false);
+            var saved=FirmwareGuidRelations.readServices(a,"/producer.efi",SCOPE);
+            assertEquals(digest,saved.get("relation_sha256"));
+            assertEquals(true,FirmwareGuidRelations.validate(a,b,SCOPE,true).get("current"));
+            assertEquals(0,saved.get("resolved_calls"));
+            assertTrue(saved.toString(),saved.toString().contains("producer_publication_kind=typed_constructed_interface_table"));
+            assertTrue(saved.toString(),saved.toString().contains("native_same_block_pointer_store"));
+        }finally{project.close();}
+    }
+
     @Test public void actualNativePpiPublicationAndLocatedMethodCandidate() throws Exception {
         String root=temp.getRoot().getAbsolutePath();
         GhidraProject project=GhidraProject.createProject(root,"native-interface",false);

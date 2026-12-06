@@ -439,7 +439,8 @@ final class FirmwareGuidRelations {
                     !u.get("abi").equals(m.get("abi")) || !u.get("method").equals(m.get("method"))) continue;
                 result.add(JsonHelper.mapOf("kind","static_interface_method_candidate",
                     "consumer_method",u,"producer_method",m,"consumer_lookup",consumer.get("call"),
-                    "producer_publication",producer.get("call"),"guid",consumer.get("guid"),
+                    "producer_publication",producer.get("call"),"producer_interface",publication.get("interface"),
+                    "producer_publication_kind",publication.get("kind"),"guid",consumer.get("guid"),
                     "native_signature_compatible",true,"unique_runtime_target_verified",false,
                     "runtime_success_verified",false,"resolved_call",false));
             }

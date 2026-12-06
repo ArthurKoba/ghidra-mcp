@@ -73,12 +73,24 @@ final class FirmwareServiceEvidence {
      * with the address of that RAM cell. Only a pointer-sized constant or
      * transparent, same-sized COPY/CAST chain is accepted. */
     static Address constantAddress(Program p, Varnode value) {
+        return concreteAddress(p,value,true);
+    }
+
+    static Address storageAddress(Program p,Varnode value) {
+        return concreteAddress(p,value,false);
+    }
+
+    /** Concrete pointer value, not a loaded value. Storage-only callers may
+     * accept mapped, uninitialized data; code/GUID reads still need bytes. */
+    private static Address concreteAddress(Program p,Varnode value,boolean initialized) {
         if (value==null || value.getSize()!=p.getDefaultPointerSize()) return null;
         for (int i=0;i<8;i++) {
             if (value.isConstant()) {
                 try {
                     Address a=p.getAddressFactory().getDefaultAddressSpace().getAddress(value.getOffset());
-                    return p.getMemory().getLoadedAndInitializedAddressSet().contains(a) ? a : null;
+                    if(initialized)return p.getMemory().getLoadedAndInitializedAddressSet().contains(a)?a:null;
+                    var block=p.getMemory().getBlock(a);
+                    return block!=null && block.isLoaded() && !block.isOverlay() && !block.isExternalBlock()?a:null;
                 } catch (RuntimeException e) { return null; }
             }
             PcodeOp def=value.getDef();
@@ -162,10 +174,16 @@ final class FirmwareServiceEvidence {
     }
 
     private static Address staticPointer(Program p,Address slot,int size) throws Exception {
+        return staticPointer(p,slot,size,true);
+    }
+
+    private static Address staticPointer(Program p,Address slot,int size,boolean initialized) throws Exception {
         long value=scalarAt(p,slot,size);
         if(value==0)return null;
         var address=p.getAddressFactory().getDefaultAddressSpace().getAddress(value);
-        if(!p.getMemory().getLoadedAndInitializedAddressSet().contains(address))return null;
+        var block=p.getMemory().getBlock(address);
+        if(block==null || !block.isLoaded() || block.isOverlay() || block.isExternalBlock() ||
+            (initialized && !p.getMemory().getLoadedAndInitializedAddressSet().contains(address)))return null;
         // A native reference, when present, must agree with the mapped bytes.
         for(var ref:p.getReferenceManager().getReferencesFrom(slot)){
             if(ref.isMemoryReference() && ref.getReferenceType().isData() &&
@@ -190,7 +208,7 @@ final class FirmwareServiceEvidence {
             Address g=staticPointer(p,descriptor.addNoWrap(n),n);
             Address slot=descriptor.addNoWrap(2*n);
             long rawInterface=scalarAt(p,slot,n);
-            Address iface=rawInterface==0?null:staticPointer(p,slot,n);
+            Address iface=rawInterface==0?null:staticPointer(p,slot,n,false);
             if(g==null || (rawInterface!=0 && iface==null) ||
                 !staticData(p,g,16) || guidBytes(p,g)==null)return List.of();
             if(rawInterface==0)for(var ref:p.getReferenceManager().getReferencesFrom(slot)){
@@ -272,7 +290,8 @@ final class FirmwareServiceEvidence {
     private static Map<String,Object> publication(Program p,Address interfaceAddress) {
         var data=p.getListing().getDefinedDataAt(interfaceAddress);
         if(data==null || !(unwrap(data.getDataType()) instanceof Structure structure) ||
-            data.getNumComponents()>64 || structure.getLength()>4096) return null;
+            data.getNumComponents()>64 || structure.getLength()>4096 ||
+            !staticData(p,interfaceAddress,structure.getLength())) return null;
         var methods=new ArrayList<Map<String,Object>>();
         for(int i=0;i<data.getNumComponents();i++) {
             var component=data.getComponent(i);
@@ -294,6 +313,134 @@ final class FirmwareServiceEvidence {
         if(methods.isEmpty()) return null;
         return JsonHelper.mapOf("interface",address(p,interfaceAddress),"type",structure.getPathName(),
             "size",structure.getLength(),"methods",methods,"kind","typed_static_interface_table");
+    }
+
+    /** A same-basic-block construction witness: every slot in a fully
+     * typed function-pointer table has a concrete native store before the
+     * publication call. Unknown calls/stores invalidate the preceding witness.
+     * This proves the values on the observed path, not runtime installation,
+     * lifetime, or a unique provider. It does not change the listing. */
+    private static Map<String,Object> constructedPublication(Program p,Function caller,
+            PcodeOp publish,Address tableAddress) {
+        var data=p.getListing().getDefinedDataAt(tableAddress);
+        int n=p.getDefaultPointerSize();
+        if(data==null || (n!=4 && n!=8) || p.getLanguage().isBigEndian() ||
+            !(unwrap(data.getDataType()) instanceof Structure structure) ||
+            publish.getParent()==null || data.getNumComponents()==0 ||
+            data.getNumComponents()>16 || structure.getLength()!=data.getNumComponents()*n)
+            return null;
+        var block=p.getMemory().getBlock(tableAddress);
+        try {
+            if(block==null || !block.isLoaded() || !block.isWrite() || block.isExecute() ||
+                block.isOverlay() || block.isExternalBlock() ||
+                !block.contains(tableAddress.addNoWrap(structure.getLength()-1)))return null;
+            // Do not interpret defined code or a mixed/partial structure as a table.
+            if(p.getFunctionManager().getFunctionContaining(tableAddress)!=null)return null;
+            var slots=new TreeMap<Address,FunctionDefinition>();
+            for(int i=0;i<data.getNumComponents();i++){
+                Data component=data.getComponent(i);
+                if(component==null || component.getLength()!=n ||
+                    !component.getAddress().equals(tableAddress.addNoWrap((long)i*n)))return null;
+                var def=method(component.getDataType());
+                if(def==null || abi(p,def)==null)return null;
+                slots.put(component.getAddress(),def);
+            }
+            var methods=new TreeMap<Address,Map<String,Object>>();
+            var it=publish.getParent().getIterator();
+            int scanned=0;
+            boolean found=false;
+            while(it.hasNext()){
+                if(++scanned>4096)return null;
+                var op=it.next();
+                if(op==publish){found=true;break;}
+                if(op.getOpcode()==PcodeOp.CALL || op.getOpcode()==PcodeOp.CALLIND ||
+                    op.getOpcode()==PcodeOp.CALLOTHER){
+                    methods.clear();continue;
+                }
+                Address destination=null;
+                Varnode value=null;
+                int size=0;
+                if(op.getOpcode()==PcodeOp.STORE){
+                    if(!op.getInput(0).isConstant()){methods.clear();continue;}
+                    if((int)op.getInput(0).getOffset()!=tableAddress.getAddressSpace().getSpaceID()){
+                        methods.clear();continue;
+                    }
+                    destination=storageAddress(p,op.getInput(1));
+                    value=op.getInput(2);size=value.getSize();
+                    if(destination==null){methods.clear();continue;}
+                }else if(op.getOutput()!=null && op.getOutput().isAddress() &&
+                    op.getOutput().getAddress().getAddressSpace().equals(tableAddress.getAddressSpace())){
+                    destination=op.getOutput().getAddress();size=op.getOutput().getSize();
+                    // High pcode represents the call's own memory effect
+                    // before the CALL op. It is not an earlier native write.
+                    if(callEffect(op,publish,destination))continue;
+                    if(op.getOpcode()==PcodeOp.COPY && op.getNumInputs()==1){
+                        value=op.getInput(0);
+                        if(value.isAddress() && destination.equals(value.getAddress()) && value.getSize()==size)continue;
+                    }else if(op.getOpcode()==PcodeOp.PTRSUB && op.getNumInputs()==2 &&
+                        op.getInput(0).isConstant() && op.getInput(0).getOffset()==0 &&
+                        op.getInput(0).getSize()==size && op.getInput(1).isConstant() &&
+                        op.getInput(1).getSize()==size){
+                        // Native high pcode emits PTRSUB(0, address) directly
+                        // into a RAM varnode for some immediate pointer stores.
+                        value=op.getInput(1);
+                    }
+                }else continue;
+                if(size<=0){methods.clear();continue;}
+                Address end=destination.addNoWrap(size-1);
+                boolean overlap=false;
+                for(var slot:slots.keySet()){
+                    if(destination.compareTo(slot.addNoWrap(n-1))<=0 && end.compareTo(slot)>=0){
+                        methods.remove(slot);overlap=true;
+                    }
+                }
+                if(!overlap || size!=n || value==null || !slots.containsKey(destination))continue;
+                Address target=constantAddress(p,value);
+                var function=target==null?null:p.getFunctionManager().getFunctionAt(target);
+                var targetBlock=target==null?null:p.getMemory().getBlock(target);
+                String key=abi(p,slots.get(destination));
+                if(function==null || function.isExternal() || function.isThunk() ||
+                    function.getSignatureSource()==SourceType.DEFAULT || !key.equals(abi(p,function.getSignature())) ||
+                    targetBlock==null || !targetBlock.isInitialized() || !targetBlock.isExecute() ||
+                    p.getListing().getInstructionAt(target)==null)continue;
+                Address write=op.getSeqnum().getTarget();
+                var insn=p.getListing().getInstructionAt(write);
+                Address call=publish.getSeqnum().getTarget();
+                if(insn==null || !caller.getBody().contains(write) || insn.getFlowType().isCall() ||
+                    write.compareTo(publish.getParent().getStart())<0 ||
+                    write.compareTo(publish.getParent().getStop())>0 || write.compareTo(call)>=0)continue;
+                boolean nativeWrite=false;
+                var refs=p.getReferenceManager().getReferencesFrom(write);
+                if(refs.length>4096)return null;
+                for(var ref:refs)
+                    if(ref.isMemoryReference() && ref.getReferenceType().isWrite() &&
+                        destination.equals(ref.getToAddress()))nativeWrite=true;
+                if(!nativeWrite)continue;
+                // The exact machine store must be the last known write to
+                // this slot in the native interval ending at publication.
+                // Do not accept a high-pcode store scheduled past a clobber.
+                boolean laterWrite=false;
+                int inspected=0;
+                for(int byteOffset=0;byteOffset<n;byteOffset++){
+                    var writes=p.getReferenceManager().getReferencesTo(destination.addNoWrap(byteOffset));
+                    while(writes.hasNext()){
+                        if(++inspected>4096)return null;
+                        var ref=writes.next();
+                        if(ref.getReferenceType().isWrite() && ref.getFromAddress().compareTo(write)>0 &&
+                            ref.getFromAddress().compareTo(call)<0)laterWrite=true;
+                    }
+                }
+                if(laterWrite)continue;
+                methods.put(destination,JsonHelper.mapOf("slot_offset",destination.subtract(tableAddress),
+                    "slot",address(p,destination),"target",address(p,target),
+                    "abi",key,"method",slots.get(destination).getName(),"write",address(p,write),
+                    "evidence_kind","native_same_block_pointer_store"));
+            }
+            if(!found || methods.size()!=slots.size())return null;
+            return JsonHelper.mapOf("interface",address(p,tableAddress),"type",structure.getPathName(),
+                "size",structure.getLength(),"methods",new ArrayList<>(methods.values()),
+                "kind","typed_constructed_interface_table","runtime_success_verified",false);
+        }catch(Exception e){return null;}
     }
 
     private static Varnode strip(Varnode v) {
@@ -491,7 +638,7 @@ final class FirmwareServiceEvidence {
                     row.put("descriptor_count",descriptors.size());
                     row.put("descriptor_evidence_kind","native_abi_initialized_descriptor");
                     row.put("interface_state",d.interfaceAddress()==null?"null_marker":"mapped");
-                    addReferencedPublication(p,row,d.interfaceAddress());
+                    addReferencedPublication(p,caller,op,row,d.interfaceAddress());
                     result.add(row);
                 }
                 return result;
@@ -520,10 +667,13 @@ final class FirmwareServiceEvidence {
             published=pointerValue(field(definedAt(p,argument,"EFI_PEI_PPI_DESCRIPTOR"),"Ppi"));
         else if ("EFI_INSTALL_PROTOCOL_INTERFACE".equals(signature.name()) ||
                  "EFI_REINSTALL_PROTOCOL_INTERFACE".equals(signature.name()))
-            published=constantAddress(p,op.getInput(4));
-        else if ("EFI_PEI_LOCATE_PPI".equals(signature.name())) output=constantAddress(p,op.getInput(5));
-        else if ("EFI_LOCATE_PROTOCOL".equals(signature.name())) output=constantAddress(p,op.getInput(3));
-        addPublication(p,row,published);
+            published=storageAddress(p,op.getInput(4));
+        else if ("EFI_PEI_LOCATE_PPI".equals(signature.name())) output=storageAddress(p,op.getInput(5));
+        else if ("EFI_LOCATE_PROTOCOL".equals(signature.name()) ||
+                 "EFI_HANDLE_PROTOCOL".equals(signature.name()) ||
+                 "EFI_OPEN_PROTOCOL".equals(signature.name()))
+            output=storageAddress(p,op.getInput(3));
+        addPublication(p,caller,op,row,published);
         if(output!=null) {
             var uses=interfaceUses(p,caller,op,output);
             if(!uses.isEmpty()) row.put("interface_uses",uses);
@@ -610,16 +760,17 @@ final class FirmwareServiceEvidence {
         }
     }
 
-    private static void addPublication(Program p,Map<String,Object> row,Address published) {
+    private static void addPublication(Program p,Function caller,PcodeOp op,Map<String,Object> row,Address published) {
         if(published!=null) {
             row.put("interface_address",address(p,published));
-            var table=publication(p,published);
+            var table=constructedPublication(p,caller,op,published);
+            if(table==null)table=publication(p,published);
             if(table!=null)row.put("interface_publication",table);
         }
     }
 
-    private static void addReferencedPublication(Program p,Map<String,Object> row,Address published) throws Exception {
-        addPublication(p,row,published);
+    private static void addReferencedPublication(Program p,Function caller,PcodeOp op,Map<String,Object> row,Address published) throws Exception {
+        addPublication(p,caller,op,row,published);
         if(published==null)return;
         var run=referencedPointerRun(p,published);
         if(run.isEmpty())return;
@@ -749,7 +900,14 @@ final class FirmwareServiceEvidence {
                     var observations=observations(p,f,op,diagnostics,verifiedPei);
                     if(observations.isEmpty())continue;
                     Address call=op.getSeqnum().getTarget();
-                    for(var row:observations)row.put("program_identity",identity);
+                    for(var row:observations){
+                        row.put("program_identity",identity);
+                        if(row.get("interface_publication") instanceof Map<?,?> publication)
+                            diagnostics.merge("typed_constructed_interface_table".equals(publication.get("kind"))?
+                                "constructed_interface_publications":"static_interface_publications",1,Integer::sum);
+                        if(row.get("interface_uses") instanceof List<?> uses)
+                            diagnostics.merge("typed_interface_uses",uses.size(),Integer::sum);
+                    }
                     String text=JsonHelper.toJson(observations.size()==1?observations.getFirst():
                         JsonHelper.mapOf("kind","typed_static_service_call_list","program_identity",identity,
                             "observations",observations));
