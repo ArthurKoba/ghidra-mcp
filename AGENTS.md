@@ -25,6 +25,21 @@ You are a coding agent working on **ghidra-mcp**, a Model Context Protocol serve
 3. Maintain CI/CD pipeline health
 4. Community PR reviews
 
+## Native capability integration boundary
+
+For Briareus integration, expose existing Ghidra APIs and installed extension
+capabilities through reliable MCP contracts. The acceptance target is usable
+native operations, accurate evidence, explicit unresolved results, and
+persistence/readback, not perfect recovery of a particular binary. Do not build
+a parallel analyzer, board-specific recovery algorithm or second analysis
+database, or change live Ghidra settings to obtain expected counts. Native
+algorithm limitations belong to a separate engine-development task. Preserve
+existing evidence adapters and fix actual adapter defects; do not disguise
+missing MCP operations as upstream limitations.
+
+The integration requirements and owner decision are recorded in Briareus
+issues #576/#572/#574 and its analysis owner guide.
+
 ## Guidelines
 
 - Run tests before committing: `pytest tests/unit/ -v --no-cov`
