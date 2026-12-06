@@ -1,7 +1,7 @@
 {
   "version": "7.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 261,
+  "total_endpoints": 278,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -127,6 +127,17 @@
       "description": "Trace value propagation through a function (PCode graph, forward/backward)"
     },
     {
+      "path": "/analyze_firmware_services",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256",
+        "dry_run"
+      ],
+      "description": "Bounded native decompiler pass for typed static UEFI service calls with exact GUID argument evidence. Persists observations only for complete scans; not runtime proof."
+    },
+    {
       "path": "/analyze_for_documentation",
       "method": "GET",
       "category": "analysis",
@@ -213,6 +224,16 @@
         "strict_mode"
       ],
       "description": "Apply data type"
+    },
+    {
+      "path": "/apply_firmware_uefi_types",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Apply or read back phase-specific native UEFI entry types from verified FFS provenance. Preserves existing signatures and instructions; unresolved phases are explicit."
     },
     {
       "path": "/apply_function_documentation",
@@ -408,6 +429,21 @@
       "description": "Report of source file strings and their FUN_* functions"
     },
     {
+      "path": "/bind_firmware_existing_section",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "section_path",
+        "section_sha256",
+        "program_path",
+        "domain_file_id",
+        "repair_compact_pe_mappings"
+      ],
+      "description": "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis. Optional repair_compact_pe_mappings restores only a verified compact PE32 uninitialized block and invalidates the analyzed flag."
+    },
+    {
       "path": "/bulk_fuzzy_match",
       "method": "GET",
       "category": "documentation",
@@ -510,6 +546,16 @@
       "category": "headless",
       "params": [],
       "description": "Close the currently open project"
+    },
+    {
+      "path": "/collect_firmware_guid_evidence",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256"
+      ],
+      "description": "Collect bounded defined EFI_GUID observations from an exact open program path. No inference from raw byte coincidences."
     },
     {
       "path": "/compare_programs_documentation",
@@ -1028,6 +1074,16 @@
       "description": "Disassemble function"
     },
     {
+      "path": "/discover_firmware_guids",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Discover known GUID bytes at native data-reference destinations using verified UEFI types. Preserves existing data and instructions; no call inference."
+    },
+    {
       "path": "/embed_struct_field",
       "method": "POST",
       "category": "datatype",
@@ -1309,6 +1365,48 @@
         "program"
       ],
       "description": "Get field access context"
+    },
+    {
+      "path": "/get_firmware_dispatch_requirements",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program"
+      ],
+      "description": "Read native firmware dispatch predicates and ordering requirements from verified module provenance. No runtime or call claim."
+    },
+    {
+      "path": "/get_firmware_guid_relations",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_path",
+        "scope_sha256"
+      ],
+      "description": "Read persisted native GUID candidate relations by scope and target path. Historical evidence is not a verified call or current target validation."
+    },
+    {
+      "path": "/get_firmware_service_dependencies",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_path",
+        "scope_sha256"
+      ],
+      "description": "Read persisted static producer-consumer dependency observations. Historical evidence is not runtime execution or a resolved call."
+    },
+    {
+      "path": "/get_firmware_service_evidence",
+      "method": "GET",
+      "category": "analysis",
+      "params": [
+        "program",
+        "scope_sha256",
+        "evidence_sha256"
+      ],
+      "description": "Read native typed static UEFI service observations for a verified evidence digest; historical evidence is not runtime proof."
     },
     {
       "path": "/get_full_call_graph",
@@ -1629,6 +1727,18 @@
       "description": "Import a binary file from disk into the current Ghidra project and open it. For raw firmware binaries, specify language (e.g. 'ARM:LE:32:Cortex') and optionally compiler_spec (e.g. 'default')."
     },
     {
+      "path": "/import_firmware_section",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "section_path",
+        "section_sha256"
+      ],
+      "description": "Import one exact native PE or TE firmware section with verified source and section digests, persistent provenance and readback. No raw fallback or overwrite."
+    },
+    {
       "path": "/import_program",
       "method": "POST",
       "category": "headless",
@@ -1651,6 +1761,42 @@
         "program"
       ],
       "description": "Inspect memory bytes"
+    },
+    {
+      "path": "/inventory_firmware_container",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256"
+      ],
+      "description": "Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact. Does not import programs or establish complete corpus coverage."
+    },
+    {
+      "path": "/link_firmware_guid_candidates",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "dry_run"
+      ],
+      "description": "Compare two exact open program paths and persist native per-address GUID candidate relations in the source Program database. Never creates CALL XREFs; save and reopen to verify."
+    },
+    {
+      "path": "/link_firmware_service_dependencies",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "source_evidence_sha256",
+        "target_evidence_sha256",
+        "dry_run"
+      ],
+      "description": "Persist scoped static producer-consumer dependency observations from two exact programs and verified native evidence digests. Does not resolve interface call targets."
     },
     {
       "path": "/list_analyzers",
@@ -1978,6 +2124,17 @@
       "description": "Load program from Ghidra project (headless)"
     },
     {
+      "path": "/match_firmware_existing",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "file_path",
+        "sha256",
+        "folder"
+      ],
+      "description": "Preflight an exact saved firmware folder against prepared native source sections and original FileBytes. No mutations."
+    },
+    {
       "path": "/mcp/health",
       "method": "GET",
       "category": "utility",
@@ -2098,6 +2255,16 @@
       "description": "Temporarily enable, disable, or query scoped automation prompt handling"
     },
     {
+      "path": "/propagate_firmware_table_types",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "verify_only"
+      ],
+      "description": "Propagate verified UEFI entry service-table pointers using bounded native SSA and exact writes, preserving existing types. No interface-call inference."
+    },
+    {
       "path": "/read_memory",
       "method": "GET",
       "category": "analysis",
@@ -2128,6 +2295,18 @@
         "program"
       ],
       "description": "Preview or recover missing functions at already decoded direct-call targets. Bounded and overlap-safe; does not infer indirect targets."
+    },
+    {
+      "path": "/recover_evidenced_functions",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "dry_run",
+        "max_candidates",
+        "max_passes",
+        "program"
+      ],
+      "description": "Recover entries from native direct calls, unique computed-call references, typed function pointers and registered entry points. Bounded native disassembly of eligible undefined x86 entries; no speculative targets or new call edges."
     },
     {
       "path": "/recreate_struct",
@@ -2810,6 +2989,18 @@
         "program"
       ],
       "description": "Validate data type syntax"
+    },
+    {
+      "path": "/validate_firmware_relations",
+      "method": "POST",
+      "category": "analysis",
+      "params": [
+        "program",
+        "target_program",
+        "scope_sha256",
+        "services"
+      ],
+      "description": "Revalidate saved candidate or service dependency relations against two exact idle native programs without mutation."
     },
     {
       "path": "/validate_function_prototype",

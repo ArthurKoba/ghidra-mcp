@@ -25,6 +25,9 @@ public class HeadlessManagementService {
     private final HeadlessProgramProvider programProvider;
     private final GhidraServerManager serverManager;
     private final ArtifactStageStore artifactStageStore;
+    // One bounded, immutable, source-specific enumeration; no Ghidra handles.
+    private volatile FirmwareContainerInventory.Snapshot preparedFirmware;
+    private volatile FirmwareExistingBinding.Plan preparedExisting;
 
     public HeadlessManagementService(HeadlessProgramProvider programProvider,
                                      GhidraServerManager serverManager) {
@@ -168,10 +171,88 @@ public class HeadlessManagementService {
     public Response artifactStageCancel(
             @Param(value = "stage_id", source = ParamSource.BODY) String stageId) {
         try {
-            return Response.ok(requireArtifactStageStore().cancel(stageId));
+            var result = requireArtifactStageStore().cancel(stageId);
+            preparedFirmware = null;
+            preparedExisting = null;
+            return Response.ok(result);
         } catch (Exception e) {
             return Response.err(e.getMessage());
         }
+    }
+
+    @McpTool(path = "/inventory_firmware_container", method = "POST",
+            description = "Read native FV executable-section provenance and DEPEX from an approved staged firmware artifact. Does not import programs or establish complete corpus coverage.",
+            category = "headless")
+    public Response inventoryFirmwareContainer(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha256) {
+        if (filePath == null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot() == null
+                || SecurityConfig.getInstance().getFileRoot().isBlank())
+            return Response.err("Configured file root and staged path required");
+        File file = resolveWithinRootOrLog(filePath, "/inventory_firmware_container");
+        if (file == null) return Response.err(FILE_ROOT_DENY);
+        preparedFirmware = null;
+        preparedExisting = null;
+        try {
+            var prepared = FirmwareContainerInventory.prepare(file, sha256);
+            preparedFirmware = prepared;
+            return Response.ok(prepared.inventory());
+        } catch (Exception e) { return Response.err("Native firmware inventory failed: " + e.getMessage()); }
+    }
+
+    @McpTool(path = "/import_firmware_section", method = "POST",
+            description = "Import one exact native PE or TE firmware section with verified source and section digests, persistent provenance and readback. No raw fallback or overwrite.",
+            category = "headless")
+    public Response importFirmwareSection(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha256,
+            @Param(value = "section_path", source = ParamSource.BODY) String sectionPath,
+            @Param(value = "section_sha256", source = ParamSource.BODY) String sectionSha) {
+        if (filePath == null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot() == null
+                || SecurityConfig.getInstance().getFileRoot().isBlank())
+            return Response.err("Configured file root and staged path required");
+        File file = resolveWithinRootOrLog(filePath, "/import_firmware_section");
+        if (file == null) return Response.err(FILE_ROOT_DENY);
+        try { return Response.ok(FirmwareContainerInventory.importSection(programProvider,file,sha256,sectionPath,sectionSha,preparedFirmware)); }
+        catch (Exception e) { return Response.err("Native firmware section import failed: " + e.getMessage()); }
+    }
+
+    @McpTool(path = "/match_firmware_existing", method = "POST",
+            description = "Preflight an exact saved firmware folder against prepared native source sections and original FileBytes. No mutations.",
+            category = "headless")
+    public Response matchFirmwareExisting(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha,
+            @Param(value = "folder", source = ParamSource.BODY) String folder) {
+        preparedExisting=null;
+        if(filePath==null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot()==null ||
+            SecurityConfig.getInstance().getFileRoot().isBlank()) return Response.err("Configured file root and staged path required");
+        File file=resolveWithinRootOrLog(filePath,"/match_firmware_existing");
+        if(file==null)return Response.err(FILE_ROOT_DENY);
+        try {
+            var plan=FirmwareExistingBinding.prepare(programProvider,file,sha,folder,preparedFirmware);
+            preparedExisting=plan;
+            return Response.ok(plan.describe());
+        } catch(Exception e) {return Response.err("Existing firmware preflight failed: "+e.getMessage());}
+    }
+
+    @McpTool(path = "/bind_firmware_existing_section", method = "POST",
+            description = "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis. Optional repair_compact_pe_mappings restores only a verified compact PE32 uninitialized block and invalidates the analyzed flag.",
+            category = "headless")
+    public Response bindFirmwareExistingSection(
+            @Param(value = "file_path", source = ParamSource.BODY) String filePath,
+            @Param(value = "sha256", source = ParamSource.BODY) String sha,
+            @Param(value = "section_path", source = ParamSource.BODY) String section,
+            @Param(value = "section_sha256", source = ParamSource.BODY) String sectionSha,
+            @Param(value = "program_path", source = ParamSource.BODY) String path,
+            @Param(value = "domain_file_id", source = ParamSource.BODY) String fileId,
+            @Param(value = "repair_compact_pe_mappings", source = ParamSource.BODY, defaultValue = "false") boolean repairCompactPeMappings) {
+        if(filePath==null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot()==null ||
+            SecurityConfig.getInstance().getFileRoot().isBlank())return Response.err("Configured file root and staged path required");
+        File file=resolveWithinRootOrLog(filePath,"/bind_firmware_existing_section");
+        if(file==null)return Response.err(FILE_ROOT_DENY);
+        try {return Response.ok(FirmwareExistingBinding.bind(programProvider,file,sha,section,sectionSha,path,fileId,preparedExisting,repairCompactPeMappings));}
+        catch(Exception e){return Response.err("Existing firmware provenance binding failed: "+e.getMessage());}
     }
 
     // ========================================================================

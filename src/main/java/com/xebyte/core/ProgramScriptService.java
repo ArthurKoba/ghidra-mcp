@@ -10,6 +10,7 @@ import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.address.OverlayAddressSpace;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.Memory;
+import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.util.IntPropertyMap;
 import ghidra.program.model.util.LongPropertyMap;
@@ -3241,7 +3242,15 @@ public class ProgramScriptService {
             }
             byte[] bytes = new byte[length];
 
-            int bytesRead = memory.getBytes(address, bytes);
+            int bytesRead;
+            try {
+                bytesRead = memory.getBytes(address, bytes);
+            } catch (MemoryAccessException e) {
+                return Response.err(describeReadFailure(memory, address, e));
+            }
+            if (bytesRead <= 0) {
+                return Response.err(describeReadFailure(memory, address, null));
+            }
 
             List<Integer> dataList = new ArrayList<>();
             StringBuilder hexStr = new StringBuilder();
@@ -3260,6 +3269,25 @@ public class ProgramScriptService {
         } catch (Exception e) {
             return Response.err("Failed to read memory: " + e.getMessage());
         }
+    }
+
+    /** Explain a failed native read without treating uninitialized addresses as zero bytes. */
+    private static String describeReadFailure(Memory memory, Address address, MemoryAccessException cause) {
+        String location = address.getAddressSpace().getName() + ":" + address.toString(false);
+        MemoryBlock block = memory.getBlock(address);
+        String prefix = "Failed to read memory at " + location + ": ";
+        if (block == null) {
+            return prefix + "no native block covers this address. Inspect get_address_spaces and list_segments "
+                + "(Analyzer-G: get_data_spaces and list_data_regions).";
+        }
+        // Mapped blocks can contain initialized bytes even when isInitialized() is false.
+        if (!block.isInitialized() && !memory.getAllInitializedAddressSet().contains(address)) {
+            return prefix + "native block '" + block.getName() + "' has no initialized bytes at this address. "
+                + "The saved program does not contain readable data there; inspect the original data source "
+                + "or a verified runtime snapshot. No zero-filled bytes are inferred.";
+        }
+        String detail = cause == null ? "native read returned no bytes" : cause.getMessage();
+        return prefix + "native block '" + block.getName() + "': " + detail;
     }
 
     /**

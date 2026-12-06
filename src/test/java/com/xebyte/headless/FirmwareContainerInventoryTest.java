@@ -1,0 +1,746 @@
+package com.xebyte.headless;
+
+import com.xebyte.core.AnalysisService;
+import com.xebyte.core.JsonHelper;
+import ghidra.GhidraApplicationLayout;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.util.task.TaskMonitor;
+import ghidra.framework.Application;
+import ghidra.framework.HeadlessGhidraApplicationConfiguration;
+import org.junit.Test;
+import org.junit.Rule;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.File;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.Assert.*;
+import static org.junit.Assume.assumeTrue;
+
+public class FirmwareContainerInventoryTest {
+    @Rule public TemporaryFolder temp = new TemporaryFolder();
+    private static byte[] fixture() { return fixture(new byte[]{'M','Z',0,0,0,0,0,0,0,0,0,0,0,0,0,0}); }
+    private static byte[] fixture(byte[] executable) { return fixture(executable,0x10); }
+    private static byte[] fixture(byte[] executable, int sectionType) {
+        byte[] image = new byte[4096];
+        Arrays.fill(image, (byte)0xff);
+        Arrays.fill(image, 0, 72, (byte)0);
+        ByteBuffer b = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN);
+        // FFS2 GUID and minimal FV header with valid checksum/block map.
+        b.position(16); b.put(HexFormat.of().parseHex("78e58c8c3d8a1c4f9935896185c32dd3"));
+        b.putLong(image.length).putInt(0x4856465f).putInt(0x00000800).putShort((short)72);
+        b.putShort((short)0).putShort((short)0).put((byte)0).put((byte)2);
+        b.putInt(1).putInt(image.length).putLong(0);
+        int checksum=0; for(int i=0;i<72;i+=2) checksum+=Short.toUnsignedInt(b.getShort(i));
+        b.putShort(50,(short)-checksum);
+        // One PEIM FFS file with a TRUE/END PEI DEPEX and an executable section candidate.
+        b.position(72); b.put(HexFormat.of().parseHex("78563412341234121234123456789abc"));
+        b.putShort((short)0).put((byte)6).put((byte)0);
+        int ffsSize = 36 + executable.length;
+        b.put((byte)ffsSize).put((byte)(ffsSize >> 8)).put((byte)0).put((byte)7);
+        b.put((byte)6).put((byte)0).put((byte)0).put((byte)0x1b).put((byte)6).put((byte)8);
+        int sectionSize = executable.length + 4;
+        b.position(104); b.put((byte)sectionSize).put((byte)(sectionSize >> 8)).put((byte)0).put((byte)sectionType);
+        b.put(executable);
+        return image;
+    }
+
+    private static void initializeGhidra() throws Exception {
+        assumeTrue("1".equals(System.getenv("FIRMWARE_UTILS_FIXTURE")));
+        String install = System.getenv("GHIDRA_INSTALL_DIR");
+        assertNotNull(install);
+        if (!Application.isInitialized()) {
+            var config = new HeadlessGhidraApplicationConfiguration(); config.setInitializeLogging(false);
+            Application.initializeApplication(new GhidraApplicationLayout(new File(install)), config);
+        }
+    }
+
+    @Test public void actualNativeFvEnumerationAndDigest() throws Exception {
+        initializeGhidra();
+        byte[] image = fixture();
+        File file = temp.newFile("firmware.bin"); Files.write(file.toPath(),image);
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var result = FirmwareContainerInventory.inventory(file,sha);
+        assertEquals(result.toString(),true,result.get("native_traversal_complete"));
+        assertEquals(false,result.get("corpus_complete"));
+        assertEquals(sha,result.get("container_sha256"));
+        var rows=(List<?>)result.get("sections");
+        assertEquals(result.toString(),2,rows.size());
+        var depex=rows.stream().map(r->(Map<?,?>)r).filter(r->"dispatch_expression".equals(r.get("kind"))).findFirst().orElseThrow();
+        assertEquals("parsed",depex.get("depex_state"));
+        assertEquals("12345678-1234-1234-1234-123456789abc",((Map<?,?>)depex.get("owner")).get("ffs_guid"));
+        assertThrows(IllegalArgumentException.class,()->FirmwareContainerInventory.inventory(file,"0".repeat(64)));
+    }
+    // A minimal benign PE32+ EFI application: one executable section, a single return.
+    private static byte[] peFixture() {
+        byte[] bytes = new byte[1024];
+        var b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.put(0,(byte)'M').put(1,(byte)'Z').putInt(0x3c,0x80);
+        b.position(0x80); b.putInt(0x4550).putShort((short)0x8664).putShort((short)1);
+        b.putInt(0).putInt(0).putInt(0).putShort((short)0xf0).putShort((short)0x22);
+        int o = b.position();
+        b.putShort(o,(short)0x20b).putInt(o+4,0x200).putInt(o+16,0x1000).putInt(o+20,0x1000);
+        b.putLong(o+24,0x400000L).putInt(o+32,0x1000).putInt(o+36,0x200);
+        b.putShort(o+40,(short)6).putShort(o+48,(short)1).putInt(o+56,0x2000).putInt(o+60,0x200);
+        b.putShort(o+68,(short)10).putLong(o+72,0x100000L).putLong(o+80,0x1000L);
+        b.putLong(o+88,0x100000L).putLong(o+96,0x1000L).putInt(o+108,16);
+        b.position(o+0xf0); b.put(new byte[]{'.','t','e','x','t',0,0,0});
+        b.putInt(1).putInt(0x1000).putInt(0x200).putInt(0x200).putInt(0).putInt(0);
+        b.putShort((short)0).putShort((short)0).putInt(0x60000020);
+        b.put(0x200,(byte)0xc3);
+        return bytes;
+    }
+
+    private static byte[] pe32Fixture() {
+        byte[] bytes = new byte[1024];
+        var b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.put(0,(byte)'M').put(1,(byte)'Z').putInt(0x3c,0x80);
+        b.position(0x80); b.putInt(0x4550).putShort((short)0x14c).putShort((short)1);
+        b.putInt(0).putInt(0).putInt(0).putShort((short)0xe0).putShort((short)0x102);
+        int o=b.position();
+        b.putShort(o,(short)0x10b).putInt(o+4,0x200).putInt(o+16,0x1000).putInt(o+20,0x1000);
+        b.putInt(o+24,0x2000).putInt(o+28,0x400000).putInt(o+32,0x1000).putInt(o+36,0x200);
+        b.putShort(o+40,(short)6).putShort(o+48,(short)1).putInt(o+56,0x2000).putInt(o+60,0x200);
+        b.putShort(o+68,(short)11).putInt(o+72,0x100000).putInt(o+76,0x1000);
+        b.putInt(o+80,0x100000).putInt(o+84,0x1000).putInt(o+92,16);
+        b.position(o+0xe0); b.put(new byte[]{'.','t','e','x','t',0,0,0});
+        b.putInt(1).putInt(0x1000).putInt(0x200).putInt(0x200).putInt(0).putInt(0);
+        b.putShort((short)0).putShort((short)0).putInt(0x60000020);
+        b.put(0x200,(byte)0xc3);
+        return bytes;
+    }
+
+    private static byte[] teFixture() {
+        byte[] bytes = new byte[512];
+        var b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.put((byte)'V').put((byte)'Z').putShort((short)0x8664);
+        b.put((byte)1).put((byte)10).putShort((short)0x128);
+        b.putInt(0x200).putInt(0x200).putLong(0x400000L).putLong(0).putLong(0);
+        b.put(new byte[]{'.','t','e','x','t',0,0,0});
+        b.putInt(1).putInt(0x200).putInt(1).putInt(0x200).putInt(0).putInt(0);
+        b.putShort((short)0).putShort((short)0).putInt(0x60000020);
+        b.put(0x100,(byte)0xc3);
+        return bytes;
+    }
+
+    @Test public void actualNativeTeImport() throws Exception {
+        initializeGhidra();
+        byte[] image = fixture(teFixture(),0x12);
+        File file = temp.newFile("real-te.fv"); Files.write(file.toPath(),image);
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var inventory = FirmwareContainerInventory.inventory(file,sha);
+        var section = ((List<?>)inventory.get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"TE Image Section".equals(r.get("section_type"))).findFirst().orElseThrow();
+        var owner = new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"firmware-te-import"));
+        try {
+            var imported = FirmwareContainerInventory.importSection(owner,file,sha,(String)section.get("path"),(String)section.get("sha256"));
+            assertEquals(true,imported.get("verified"));
+            assertEquals("x86:LE:64:default",imported.get("language"));
+            assertEquals(0,owner.getAllOpenPrograms().length);
+        } finally { owner.closeProject(); }
+    }
+
+    @Test public void preparedInventoryReuseChecksCurrentBytesAndPreservesNativeIdentity() throws Exception {
+        initializeGhidra();
+        byte[] image = fixture(peFixture());
+        File file = temp.newFile("prepared.fv"); Files.write(file.toPath(),image);
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var prepared = FirmwareContainerInventory.prepare(file,sha);
+        var row = ((List<?>)prepared.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        String path = (String)row.get("path"), sectionSha = (String)row.get("sha256");
+        assertThrows(UnsupportedOperationException.class, () -> prepared.inventory().clear());
+        assertThrows(UnsupportedOperationException.class, row::clear);
+        var owner = new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"prepared-firmware-import"));
+        try {
+            var imported = FirmwareContainerInventory.importSection(owner,file,sha,path,sectionSha,prepared);
+            assertEquals(true,imported.get("native_inventory_reused"));
+            assertEquals(true,imported.get("verified"));
+            byte[] changed = image.clone(); changed[changed.length-1] ^= 1;
+            Files.write(file.toPath(),changed);
+            assertThrows(IllegalArgumentException.class,
+                () -> FirmwareContainerInventory.importSection(owner,file,sha,path,sectionSha,prepared));
+            Files.write(file.toPath(),image);
+            File copy = temp.newFile("copy.fv"); Files.write(copy.toPath(),image);
+            var repeated = FirmwareContainerInventory.importSection(owner,copy,sha,path,sectionSha,prepared);
+            assertEquals(false,repeated.get("native_inventory_reused"));
+            assertEquals(true,repeated.get("reused"));
+            assertEquals(imported.get("domain_file_id"),repeated.get("domain_file_id"));
+            assertEquals(0,owner.getAllOpenPrograms().length);
+        } finally { owner.closeProject(); }
+    }
+
+    @Test public void actualNativePeImportAndIdempotentReadback() throws Exception {
+        initializeGhidra();
+        byte[] image = fixture(peFixture());
+        File file = temp.newFile("real-pe.fv"); Files.write(file.toPath(),image);
+        String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var inventory = FirmwareContainerInventory.inventory(file,sha);
+        var section = ((List<?>)inventory.get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        String path = (String)section.get("path"), sectionSha = (String)section.get("sha256");
+        var owner = new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"firmware-import"));
+        try {
+            assertThrows(IllegalArgumentException.class,()->FirmwareContainerInventory.importSection(owner,file,sha,path,"0".repeat(64)));
+            var imported = FirmwareContainerInventory.importSection(owner,file,sha,path,sectionSha);
+            assertEquals(false,imported.get("reused"));
+            assertEquals(true,imported.get("verified"));
+            assertEquals(sectionSha,imported.get("source_sha256"));
+            assertEquals(0,owner.getAllOpenPrograms().length);
+            var repeated = FirmwareContainerInventory.importSection(owner,file,sha,path,sectionSha);
+            assertEquals(true,repeated.get("reused"));
+            assertEquals(imported.get("path"),repeated.get("path"));
+            assertEquals(imported.get("domain_file_id"),repeated.get("domain_file_id"));
+            assertEquals(0,owner.getAllOpenPrograms().length);
+        } finally { owner.closeProject(); }
+    }
+    private void verifyTyping(byte[] exe, int sectionType, int ffsType, boolean protect) throws Exception {
+        verifyTyping(exe,sectionType,ffsType,protect,false);
+    }
+
+    private void verifyTyping(byte[] exe, int sectionType, int ffsType, boolean protect, boolean conflict) throws Exception {
+        verifyTyping(exe,sectionType,ffsType,protect,conflict,false);
+    }
+
+    private void verifyTyping(byte[] exe,int sectionType,int ffsType,boolean protect,boolean conflict,boolean placeholders) throws Exception {
+        initializeGhidra();
+        byte[] image=fixture(exe,sectionType);
+        image[90]=(byte)ffsType;
+        if (ffsType==7 || ffsType==12) image[99]=(byte)0x13;
+        if (ffsType==10) image[99]=(byte)0x1c;
+        if (ffsType==4 || ffsType==5) image[99]=(byte)0x19; // core fixture has no DEPEX
+        File file=temp.newFile("typing.fv");
+        Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var inventory=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)inventory.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"uefi-typing"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),inventory);
+            String path=(String)imported.get("path");
+            var threading=new DirectThreadingStrategy();
+            var service=new AnalysisService(owner,threading,null);
+            Program p=owner.openProgramFromProject(path);
+            assertNotNull(p);
+            var analysis=JsonHelper.parseJson(service.runAnalysis(p.getName()).toJson());
+            assertEquals(analysis.toString(),true,analysis.get("success"));
+            var entry=p.getSymbolTable().getExternalEntryPointIterator().next();
+            var f=p.getFunctionManager().getFunctionAt(entry);
+            assertNotNull(f);
+            threading.executeWrite(p,"preserve user name and comment",()->{
+                f.setName("fixture_user_entry",SourceType.USER_DEFINED);
+                f.setComment("keep this comment");
+                if(placeholders) {
+                    var fixtureProgram=f.getProgram();
+                    var undefined=ghidra.program.model.data.Undefined.getUndefinedDataType(fixtureProgram.getDefaultPointerSize());
+                    var pointer=new ghidra.program.model.data.PointerDataType(ghidra.program.model.data.IntegerDataType.dataType,fixtureProgram.getDefaultPointerSize());
+                    f.updateFunction("__cdecl",new ghidra.program.model.listing.ReturnParameterImpl(undefined,fixtureProgram),
+                        List.of(new ghidra.program.model.listing.ParameterImpl(null,undefined,fixtureProgram,SourceType.DEFAULT),
+                            new ghidra.program.model.listing.ParameterImpl(null,pointer,fixtureProgram,SourceType.DEFAULT)),
+                        ghidra.program.model.listing.Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,false,SourceType.DEFAULT);
+                    f.setSignatureSource(SourceType.ANALYSIS);
+                    assertEquals(SourceType.DEFAULT,f.getParameter(1).getSource());
+                }
+                if(protect) f.setSignatureSource(SourceType.USER_DEFINED);
+                return null;
+            });
+            if (conflict) {
+                var manager=p.getDataTypeManager();
+                threading.executeWrite(p,"existing conflicting user type",()->{
+                    var type=new ghidra.program.model.data.StructureDataType(
+                        new ghidra.program.model.data.CategoryPath("/UefiBaseType.h"),"EFI_GUID",8,manager);
+                    manager.resolve(type,ghidra.program.model.data.DataTypeConflictHandler.KEEP_HANDLER);
+                    return null;
+                });
+            }
+            String originalSignature=f.getSignature().getPrototypeString();
+            int originalTypes=p.getDataTypeManager().getDataTypeCount(true);
+            var before=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,true).toJson());
+            assertEquals(before.toString(),false,before.get("complete"));
+            assertEquals(originalTypes,p.getDataTypeManager().getDataTypeCount(true));
+            var applied=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            if (conflict) {
+                assertTrue(applied.toString(),applied.containsKey("error"));
+                assertEquals(originalSignature,f.getSignature().getPrototypeString());
+                assertEquals(originalTypes,p.getDataTypeManager().getDataTypeCount(true));
+                assertEquals(8,p.getDataTypeManager().getDataType("/UefiBaseType.h/EFI_GUID").getLength());
+            } else if(protect || ffsType==8) {
+                assertEquals(applied.toString(),"unresolved",applied.get("state"));
+                assertEquals(originalSignature,f.getSignature().getPrototypeString());
+                assertEquals(originalTypes,p.getDataTypeManager().getDataTypeCount(true));
+            } else {
+                assertEquals(applied.toString(),"applied",applied.get("state"));
+                assertEquals(true,applied.get("entry_abi_verified"));
+                assertEquals(false,applied.get("service_call_abi_verified"));
+                var evidence=(Map<?,?>)applied.get("evidence");
+                assertEquals(switch(ffsType) {
+                    case 4->"PEI_CORE";case 5->"DXE_CORE";case 6->"PEI";
+                    case 7->"DXE";case 10->"SMM_TRADITIONAL";case 12->"SMM_DXE_COMBINED";
+                    default->throw new AssertionError("Unexpected fixture phase");
+                },evidence.get("phase"));
+                assertEquals(p.getDefaultPointerSize()==4?"__cdecl":"__fastcall",f.getCallingConventionName());
+                assertEquals(ffsType==5?1:2,f.getParameterCount());
+                assertEquals(switch(ffsType) {
+                    case 4->"EFI_SEC_PEI_HAND_OFF *";case 5->"void *";case 6->"EFI_PEI_FILE_HANDLE";
+                    default->"EFI_HANDLE";
+                },f.getParameter(0).getDataType().getName());
+                if (ffsType==4 || ffsType==5)
+                    assertTrue(f.getReturnType() instanceof ghidra.program.model.data.VoidDataType);
+                assertEquals("fixture_user_entry",f.getName());
+                assertEquals("keep this comment",f.getComment());
+                int typeCount=p.getDataTypeManager().getDataTypeCount(true);
+                p.getDomainFile().save(TaskMonitor.DUMMY);
+                assertTrue(owner.closeProgram(p));
+                p=owner.openProgramFromProject(path);
+                assertNotNull(p);
+                var readback=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,true).toJson());
+                assertEquals(readback.toString(),"verified",readback.get("state"));
+                assertEquals(applied.get("signature_sha256"),readback.get("signature_sha256"));
+                var again=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+                assertEquals(again.toString(),"already_typed",again.get("state"));
+                assertEquals(typeCount,p.getDataTypeManager().getDataTypeCount(true));
+                var reopened=p.getFunctionManager().getFunctionAt(entry);
+                assertEquals("fixture_user_entry",reopened.getName());
+                assertEquals("keep this comment",reopened.getComment());
+            }
+        } finally {owner.closeProject();}
+    }
+    @Test public void actualPe32PeimTypingAndReadback() throws Exception {verifyTyping(pe32Fixture(),0x10,6,false);}
+    @Test public void actualPeiCoreTypingAndReadback() throws Exception {verifyTyping(pe32Fixture(),0x10,4,false);}
+    @Test public void actualDxeCoreTypingAndReadback() throws Exception {verifyTyping(peFixture(),0x10,5,false);}
+    @Test public void actualTraditionalSmmTypingAndReadback() throws Exception {verifyTyping(peFixture(),0x10,10,false);}
+    @Test public void actualCombinedSmmDxeTypingAndReadback() throws Exception {verifyTyping(peFixture(),0x10,12,false);}
+    @Test public void refineDefaultPrimitivePointerSignature() throws Exception {verifyTyping(pe32Fixture(),0x10,6,false,false,true);}
+    @Test public void protectedPrimitivePointerSignatureIsNotReplaced() throws Exception {verifyTyping(pe32Fixture(),0x10,6,true,false,true);}
+    @Test public void actualPe32PlusDxeTypingAndReadback() throws Exception {verifyTyping(peFixture(),0x10,7,false);}
+    @Test public void actualTePeimTypingAndReadback() throws Exception {verifyTyping(teFixture(),0x12,6,false);}
+    @Test public void protectedSignatureIsNotReplaced() throws Exception {verifyTyping(peFixture(),0x10,7,true);}
+    @Test public void conflictingNativeTypeIsNotReplaced() throws Exception {verifyTyping(peFixture(),0x10,7,false,true);}
+    @Test public void ambiguousCombinedPhaseIsNotTyped() throws Exception {verifyTyping(peFixture(),0x10,8,false);}
+    @Test public void referencedGuidDiscoveryPreservesConflictingAndUnreferencedData() throws Exception {verifyReferencedGuids(false);}
+    @Test public void referencedGuidDiscoveryHandlesEmbeddedDataWithoutClaimingFlowTargets() throws Exception {verifyReferencedGuids(true);}
+    private void verifyReferencedGuids(boolean executable) throws Exception {
+        initializeGhidra();
+        byte[] image=fixture(peFixture());
+        image[90]=7; image[99]=0x13;
+        File file=temp.newFile("guid-discovery.fv");
+        Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"uefi-guid-discovery"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),snapshot);
+            String path=(String)imported.get("path");
+            var threading=new DirectThreadingStrategy();
+            var service=new AnalysisService(owner,threading,null);
+            Program p=owner.openProgramFromProject(path);
+            assertNotNull(p);
+            var analysis=JsonHelper.parseJson(service.runAnalysis(p.getName()).toJson());
+            assertEquals(analysis.toString(),true,analysis.get("success"));
+            var applied=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            assertEquals(applied.toString(),true,applied.get("complete"));
+            var start=p.getImageBase().add(0x4000);
+            var entry=p.getSymbolTable().getExternalEntryPointIterator().next();
+            byte[] known=HexFormat.of().parseHex("61dfe48bca93d211aa0d00e098032b8c");
+            threading.executeWrite(p,"synthetic GUID references",()->{
+                var block=p.getMemory().createInitializedBlock(".fixture_data",start,0x100,(byte)0,TaskMonitor.DUMMY,false);
+                block.setExecute(executable);
+                for (int offset:new int[]{0,32,64,96}) p.getMemory().setBytes(start.add(offset),known);
+                p.getReferenceManager().addMemoryReference(entry,start,ghidra.program.model.symbol.RefType.DATA,SourceType.USER_DEFINED,-1);
+                p.getReferenceManager().addMemoryReference(entry,start.add(32),ghidra.program.model.symbol.RefType.DATA,SourceType.USER_DEFINED,-1);
+                if(executable) {
+                    p.getReferenceManager().addMemoryReference(entry,start.add(96),ghidra.program.model.symbol.RefType.DATA,SourceType.USER_DEFINED,0);
+                    p.getSymbolTable().addExternalEntryPoint(start.add(96));
+                }
+                p.getListing().createData(start.add(32),ghidra.program.model.data.DWordDataType.dataType);
+                p.getSymbolTable().createLabel(start,"keep_guid_label",SourceType.USER_DEFINED);
+                return null;
+            });
+            var preview=JsonHelper.parseJson(service.discoverFirmwareGuids(path,true).toJson());
+            assertEquals(preview.toString(),executable?3:2,((Number)preview.get("candidate_count")).intValue());
+            assertEquals(1,((Number)preview.get("eligible_count")).intValue());
+            assertNull(p.getListing().getDefinedDataAt(start));
+            var result=JsonHelper.parseJson(service.discoverFirmwareGuids(path,false).toJson());
+            assertEquals(result.toString(),1,((Number)result.get("created_count")).intValue());
+            assertEquals(executable?2:1,((Number)result.get("blocked_count")).intValue());
+            assertEquals(false,result.get("complete"));
+            assertEquals("EFI_GUID",p.getListing().getDefinedDataAt(start).getDataType().getName());
+            assertEquals(4,p.getListing().getDefinedDataAt(start.add(32)).getLength());
+            assertNull(p.getListing().getDefinedDataAt(start.add(64)));
+            assertNull(p.getListing().getDefinedDataAt(start.add(96)));
+            assertEquals("keep_guid_label",p.getSymbolTable().getPrimarySymbol(start).getName());
+            p.getDomainFile().save(TaskMonitor.DUMMY);
+            assertTrue(owner.closeProgram(p));
+            Program reopened=owner.openProgramFromProject(path);
+            assertNotNull(reopened);
+            var readback=JsonHelper.parseJson(service.discoverFirmwareGuids(path,true).toJson());
+            assertEquals(readback.toString(),result.get("evidence_sha256"),readback.get("evidence_sha256"));
+            assertEquals(0,((Number)readback.get("created_count")).intValue());
+            var repeated=JsonHelper.parseJson(service.discoverFirmwareGuids(path,false).toJson());
+            assertEquals(result.get("evidence_sha256"),repeated.get("evidence_sha256"));
+            assertEquals(false,repeated.get("changed"));
+        } finally {owner.closeProject();}
+    }
+    private static byte[] ifdFixture(byte[] fv) {
+        byte[] image=new byte[4096+fv.length];
+        var b=ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN);
+        Arrays.fill(image,0,16,(byte)0xff);
+        b.putInt(16,0x0ff0a55a).putInt(20,0x00040003);
+        // Native parser: component map at 0x30, region table at 0x40.
+        b.putShort(0x44,(short)1).putShort(0x46,(short)1);
+        System.arraycopy(fv,0,image,4096,fv.length);
+        return image;
+    }
+
+    @Test public void actualIfdBiosRegionInventoryAndImport() throws Exception {
+        initializeGhidra();
+        byte[] fv=fixture(peFixture());
+        byte[] image=ifdFixture(fv);
+        File file=temp.newFile("ifd.bin");
+        Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var prepared=FirmwareContainerInventory.prepare(file,sha);
+        assertEquals("ifd",prepared.inventory().get("container_filesystem_type"));
+        var regions=(List<?>)prepared.inventory().get("flash_regions");
+        assertEquals(2,regions.size());
+        var bios=regions.stream().map(r->(Map<?,?>)r).filter(r->Boolean.TRUE.equals(r.get("selected_for_fv"))).findFirst().orElseThrow();
+        assertEquals(4096L,bios.get("base"));
+        assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(fv)),bios.get("sha256"));
+        assertEquals(1,prepared.inventory().get("ffs_records_seen"));
+        var row=((List<?>)prepared.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"ifd-import"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),prepared);
+            assertEquals(true,imported.get("verified"));
+            assertEquals("12345678-1234-1234-1234-123456789abc",imported.get("module_name"));
+            assertEquals("00400000",imported.get("mapped_base"));
+            var repeated=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),prepared);
+            assertEquals(true,repeated.get("reused"));
+            assertEquals(imported.get("domain_file_id"),repeated.get("domain_file_id"));
+            assertArrayEquals(image,Files.readAllBytes(file.toPath()));
+        } finally {owner.closeProject();}
+    }
+
+    // A native PE entry copies SystemTable and BootServices to two global slots.
+    private static byte[] semanticPeFixture() {
+        byte[] bytes=Arrays.copyOf(peFixture(),1536);
+        var b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.putShort(0x86,(short)2);
+        int o=0x98;
+        b.putInt(o+8,0x200).putInt(o+56,0x3000);
+        byte[] code=HexFormat.of().parseHex("488915f90f0000488b4260488905f60f000031c0c3");
+        int first=o+0xf0;
+        b.putInt(first+8,code.length);
+        System.arraycopy(code,0,bytes,0x200,code.length);
+        b.position(first+40);b.put(new byte[]{'.','d','a','t','a',0,0,0});
+        b.putInt(0x200).putInt(0x2000).putInt(0x200).putInt(0x400).putInt(0).putInt(0);
+        b.putShort((short)0).putShort((short)0).putInt(0xc0000040);
+        return bytes;
+    }
+
+    @Test public void nativeSsaTablePropagationPreservesLabelsAndSurvivesReopen() throws Exception {
+        initializeGhidra();
+        byte[] image=fixture(semanticPeFixture());
+        image[90]=7;image[99]=0x13;
+        File file=temp.newFile("tables.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var prepared=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)prepared.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"tables"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),prepared);
+            String path=(String)imported.get("path");
+            var threading=new DirectThreadingStrategy();
+            var service=new AnalysisService(owner,threading,null);
+            Program p=owner.openProgramFromProject(path);
+            assertNotNull(p);
+            var analysis=JsonHelper.parseJson(service.runAnalysis(p.getName()).toJson());
+            assertEquals(analysis.toString(),true,analysis.get("success"));
+            var typed=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            var diagnostic=p.getFunctionManager().getFunctionAt(p.getSymbolTable().getExternalEntryPointIterator().next());
+            assertEquals(typed+"; signature="+diagnostic.getSignature().getPrototypeString()+"; source="+diagnostic.getSignatureSource()+
+                "; return="+diagnostic.getReturn().getSource()+"; cc="+diagnostic.getCallingConventionName()+
+                "; params="+Arrays.toString(Arrays.stream(diagnostic.getParameters()).map(v->v.getName()+":"+v.getSource()+":"+v.getDataType().getPathName()).toArray()),true,typed.get("complete"));
+            var first=p.getImageBase().add(0x2000);
+            var second=first.add(8);
+            // Fixture-only: model undefined slots independently of default PE
+            // analyzer's primitive-data heuristic. The production pass never clears data.
+            threading.executeWrite(p,"fixture untyped slots",()->{
+                p.getListing().clearCodeUnits(first,second.add(7),false);
+                p.getSymbolTable().createLabel(first,"preserve_table_label",SourceType.USER_DEFINED);
+                return null;
+            });
+            var result=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,false).toJson());
+            if(!Integer.valueOf(2).equals(((Number)result.get("created_count")).intValue())) {
+                var d=new ghidra.app.decompiler.DecompInterface();
+                try {
+                    d.openProgram(p);var r=d.decompileFunction(diagnostic,15,TaskMonitor.DUMMY);
+                    var ops=r.getHighFunction().getPcodeOps();
+                    while(ops.hasNext()) {
+                        var op=ops.next();System.out.println("TABLE Pcode: "+op);
+                        for(var v:op.getInputs()) System.out.println("   "+v+" def="+v.getDef()+" input="+v.isInput()+" high="+v.getHigh()+" type="+(v.getHigh()==null?"null":v.getHigh().getDataType()));
+                    }
+                } finally {d.dispose();}
+            }
+            assertEquals(result.toString(),2,((Number)result.get("created_count")).intValue());
+            assertEquals(true,result.get("complete"));
+            assertEquals("EFI_SYSTEM_TABLE *",p.getListing().getDefinedDataAt(first).getDataType().getName());
+            assertEquals("EFI_BOOT_SERVICES *",p.getListing().getDefinedDataAt(second).getDataType().getName());
+            assertEquals("preserve_table_label",p.getSymbolTable().getPrimarySymbol(first).getName());
+            p.getDomainFile().save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            var reopened=owner.openProgramFromProject(path);assertNotNull(reopened);
+            var verified=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,true).toJson());
+            assertEquals(verified.toString(),result.get("evidence_sha256"),verified.get("evidence_sha256"));
+            assertEquals(true,verified.get("complete"));
+        } finally {owner.closeProject();}
+    }
+    @Test public void nativeInventoryAccountsFor265SyntheticExecutableSections() throws Exception {
+        initializeGhidra();
+        int modules=265;
+        byte[] image=new byte[4096*modules];
+        var expected=new java.util.HashSet<String>();
+        for(int i=0;i<modules;i++) {
+            byte[] exe=i%2==0?pe32Fixture():peFixture();
+            byte[] fv=fixture(exe);
+            if(i%2!=0) {fv[90]=7;fv[99]=0x13;}
+            ByteBuffer.wrap(fv).order(ByteOrder.LITTLE_ENDIAN).putInt(84,i+1);
+            System.arraycopy(fv,0,image,i*fv.length,fv.length);
+            expected.add(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(exe)));
+        }
+        File file=temp.newFile("synthetic-265.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var result=FirmwareContainerInventory.inventory(file,sha);
+        assertEquals(result.toString().substring(0,Math.min(200,result.toString().length())),true,result.get("native_traversal_complete"));
+        assertEquals(false,result.get("corpus_complete"));
+        assertEquals(modules,((Number)result.get("ffs_records_seen")).intValue());
+        var rows=((List<?>)result.get("sections")).stream().map(r->(Map<?,?>)r).toList();
+        var exeRows=rows.stream().filter(r->"native_executable_section_candidate".equals(r.get("kind"))).toList();
+        assertEquals(modules,exeRows.size());
+        assertEquals(modules,exeRows.stream().map(r->r.get("path")).distinct().count());
+        assertTrue(exeRows.stream().allMatch(r->expected.contains(r.get("sha256"))));
+        assertEquals(modules,rows.stream().filter(r->"dispatch_expression".equals(r.get("kind"))).count());
+        assertArrayEquals(image,Files.readAllBytes(file.toPath()));
+    }
+    @Test public void existingFirmwareBindingPreservesIdentityAndAnnotations() throws Exception {
+        initializeGhidra();
+        byte[] image=fixture(peFixture());
+        image[90]=7;image[99]=0x13;
+        File file=temp.newFile("existing.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        String section=(String)row.get("path"),sectionSha=(String)row.get("sha256");
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"existing-firmware"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,section,sectionSha,snapshot);
+            var project=owner.getProject();
+            var domain=project.getProjectData().getFile((String)imported.get("path"));
+            String id=domain.getFileID();
+            var p=owner.openProgramFromProject(domain.getPathname());
+            assertNotNull(p);
+            var threading=new DirectThreadingStrategy();
+            var entry=p.getSymbolTable().getExternalEntryPointIterator().next();
+            threading.executeWrite(p,"simulate legacy saved analysis",()->{
+                p.getOptions(Program.PROGRAM_INFO).removeOption("Briareus Firmware Provenance v1");
+                p.getSymbolTable().createLabel(entry,"legacy_entry_label",SourceType.USER_DEFINED);
+                p.getListing().setComment(entry,ghidra.program.model.listing.CommentType.EOL,"legacy entry annotation");
+                return null;
+            });
+            domain.save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            var legacy=project.getProjectData().getRootFolder().createFolder("legacy");
+            var moved=domain.moveTo(legacy);
+            assertEquals(id,moved.getFileID());
+            String path=moved.getPathname();
+            var plan=FirmwareExistingBinding.prepare(owner,file,sha,"/legacy",snapshot);
+            assertEquals(1,plan.describe().get("count"));
+            assertThrows(IllegalArgumentException.class,()->FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,"wrong-id",plan));
+            byte[] altered=image.clone();altered[altered.length-1]^=1;Files.write(file.toPath(),altered);
+            assertThrows(IllegalArgumentException.class,()->FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan));
+            Files.write(file.toPath(),image);
+            var bound=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan);
+            assertEquals(true,bound.get("provenance_changed"));assertEquals(id,bound.get("domain_file_id"));
+            var next=FirmwareExistingBinding.prepare(owner,file,sha,"/legacy",snapshot);
+            assertEquals(false,FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,next).get("provenance_changed"));
+            var reopened=owner.openProgramFromProject(path);assertNotNull(reopened);
+            assertEquals("legacy entry annotation",reopened.getListing().getComment(ghidra.program.model.listing.CommentType.EOL,entry));
+            assertTrue(java.util.Arrays.stream(reopened.getSymbolTable().getSymbols(entry)).anyMatch(v->"legacy_entry_label".equals(v.getName())));
+            var service=new AnalysisService(owner,threading,null);
+            assertEquals(true,JsonHelper.parseJson(service.runAnalysis(reopened.getName()).toJson()).get("success"));
+            var typing=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            assertEquals(typing.toString(),true,typing.get("complete"));
+            assertEquals(id,reopened.getDomainFile().getFileID());
+            assertEquals(1,legacy.getFiles().length);
+        }finally{owner.closeProject();}
+    }
+    private static byte[] compactPeFixture() {
+        final int o=0x98,section=0x178,raw=0x1a0;
+        byte[] bytes=Arrays.copyOf(pe32Fixture(),raw+0x20);
+        var b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(o+4,0x20).putInt(o+16,raw).putInt(o+20,raw).putInt(o+24,raw);
+        b.putInt(o+32,0x20).putInt(o+36,0x20).putInt(o+56,bytes.length).putInt(o+60,raw);
+        b.putInt(section+8,3).putInt(section+12,raw).putInt(section+16,0x20).putInt(section+20,raw);
+        b.put(raw,(byte)0xc3);
+        return bytes;
+    }
+
+    @Test public void existingCompactPeRepairPreservesIdentityAndAnalysisAnnotations() throws Exception {
+        verifyExistingCompactPeRepair(false);
+    }
+
+    @Test public void existingCompactPeRepairRejectsChangedMappingWithoutWritingBytes() throws Exception {
+        verifyExistingCompactPeRepair(true);
+    }
+
+    private void verifyExistingCompactPeRepair(boolean changedBlock) throws Exception {
+        assumeTrue("1".equals(System.getenv("FIRMWARE_COMPACT_PE_FIXTURE")));
+        initializeGhidra();
+        byte[] executable=compactPeFixture(),image=fixture(executable);
+        File file=temp.newFile("compact-existing.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        String section=(String)row.get("path"),sectionSha=(String)row.get("sha256");
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"existing-compact-pe"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,section,sectionSha,snapshot);
+            var domain=owner.getProject().getProjectData().getFile((String)imported.get("path"));
+            String id=domain.getFileID(),path=domain.getPathname();
+            var p=owner.openProgramFromProject(path);assertNotNull(p);
+            var entry=p.getImageBase().addNoWrap(0x1a0);
+            String name=p.getName();
+            var threading=new DirectThreadingStrategy();
+            threading.executeWrite(p,"simulate the old native compact loader",()->{
+                p.getOptions(Program.PROGRAM_INFO).removeOption("Briareus Firmware Provenance v1");
+                var b=p.getMemory().getBlock(entry);assertTrue(b.isInitialized());
+                var uninitialized=p.getMemory().convertToUninitialized(b);
+                assertFalse(uninitialized.isInitialized());
+                if(changedBlock)uninitialized.setRead(false);
+                p.getSymbolTable().createLabel(entry,"retained_entry",SourceType.USER_DEFINED);
+                p.getListing().setComment(entry,ghidra.program.model.listing.CommentType.EOL,"retained annotation");
+                p.getOptions(Program.PROGRAM_INFO).setBoolean(Program.ANALYZED_OPTION_NAME,true);
+                return null;
+            });
+            domain.save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            var plan=FirmwareExistingBinding.prepare(owner,file,sha,"/",snapshot);
+            var defaultBinding=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan);
+            assertEquals(false,defaultBinding.get("native_mapping_verified"));
+            assertEquals(false,defaultBinding.get("mapping_repaired"));
+            var requested=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan,true);
+            assertEquals(requested.toString(),!changedBlock,requested.get("mapping_repaired"));
+            assertEquals(!changedBlock,requested.get("native_mapping_verified"));
+            assertEquals(id,requested.get("domain_file_id"));
+            assertEquals(false,requested.get("provenance_changed"));
+            if(changedBlock)assertNotNull(requested.get("mapping_repair_reason"));
+            var reopened=owner.openProgramFromProject(path);assertNotNull(reopened);
+            assertEquals(name,reopened.getName());
+            assertEquals(sectionSha,reopened.getExecutableSHA256());
+            assertEquals(id,reopened.getDomainFile().getFileID());
+            assertEquals("retained annotation",reopened.getListing().getComment(ghidra.program.model.listing.CommentType.EOL,entry));
+            assertTrue(Arrays.stream(reopened.getSymbolTable().getSymbols(entry)).anyMatch(v->"retained_entry".equals(v.getName())));
+            var block=reopened.getMemory().getBlock(entry);
+            assertEquals(!changedBlock,block.isInitialized());
+            assertEquals(changedBlock,ghidra.program.util.GhidraProgramUtilities.isAnalyzed(reopened));
+            if(!changedBlock) {
+                byte[] mapped=new byte[0x20];assertEquals(mapped.length,block.getBytes(entry,mapped));
+                assertArrayEquals(Arrays.copyOfRange(executable,0x1a0,0x1c0),mapped);
+                var service=new AnalysisService(owner,threading,null);
+                assertEquals(true,JsonHelper.parseJson(service.runAnalysis(reopened.getName()).toJson()).get("success"));
+                assertNotNull(reopened.getListing().getInstructionAt(entry));
+                assertNotNull(reopened.getFunctionManager().getFunctionAt(entry));
+                domain.save(TaskMonitor.DUMMY);
+            }
+            assertTrue(owner.closeProgram(reopened));
+            var again=FirmwareExistingBinding.prepare(owner,file,sha,"/",snapshot);
+            var reused=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,again,true);
+            assertEquals(false,reused.get("mapping_repaired"));
+            assertEquals(false,reused.get("provenance_changed"));
+            assertEquals(!changedBlock,reused.get("native_mapping_verified"));
+        }finally{owner.closeProject();}
+    }
+
+    /** Synthetic IA32 PEIM with a stock PI accessor and a two-entry
+     * terminating InstallPpi descriptor list, including a marker. */
+    @Test public void nativePeiAccessorAndDescriptorListSurviveSavedReadback() throws Exception {
+        initializeGhidra();
+        byte[] exe=pe32Fixture();
+        var b=ByteBuffer.wrap(exe).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(0x98+0xe0+8,0x200);
+        byte[] entry=HexFormat.of().parseHex("e83b0000008b10688010400050ff521883c40831c0c3");
+        byte[] accessor=HexFormat.of().parseHex("5589e583ec0c8d45f48945fc8b45fc0f01088b45f68b40fcc9c3");
+        System.arraycopy(entry,0,exe,0x200,entry.length);
+        System.arraycopy(accessor,0,exe,0x240,accessor.length);
+        b.putInt(0x280,0x10).putInt(0x284,0x4010b0).putInt(0x288,0);
+        b.putInt(0x28c,0x80000010).putInt(0x290,0x4010c0).putInt(0x294,0x4010d0);
+        System.arraycopy(HexFormat.of().parseHex("61dfe48bca93d211aa0d00e098032b8c"),0,exe,0x2b0,16);
+        System.arraycopy(HexFormat.of().parseHex("78563412341234121234123456789abc"),0,exe,0x2c0,16);
+        byte[] image=fixture(exe);
+        File file=temp.newFile("pei-accessor-list.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"native-pei-list"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,(String)row.get("path"),(String)row.get("sha256"),snapshot);
+            String path=(String)imported.get("path");
+            var threading=new DirectThreadingStrategy();var service=new AnalysisService(owner,threading,null);
+            Program p=owner.openProgramFromProject(path);assertNotNull(p);
+            var analysis=JsonHelper.parseJson(service.runAnalysis(p.getName()).toJson());
+            assertEquals(analysis.toString(),true,analysis.get("success"));
+            var typing=JsonHelper.parseJson(service.applyFirmwareUefiTypes(path,false).toJson());
+            assertEquals(typing.toString(),true,typing.get("complete"));
+            var getter=p.getFunctionManager().getFunctionAt(p.getImageBase().add(0x1040));
+            assertNotNull(getter);
+            var preview=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,true).toJson());
+            assertEquals(preview.toString(),1,((Number)preview.get("accessor_count")).intValue());
+            assertEquals(0,((Number)preview.get("created_count")).intValue());
+            var typed=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,false).toJson());
+            assertEquals(typed.toString(),1,((Number)typed.get("accessor_created_count")).intValue());
+            assertEquals("__cdecl",getter.getCallingConventionName());
+            var scope="a".repeat(64);
+            var evidence=JsonHelper.parseJson(service.analyzeFirmwareServices(path,scope,false).toJson());
+            assertEquals(evidence.toString(),true,evidence.get("complete"));
+            assertEquals(evidence.toString(),2,((Number)evidence.get("observation_count")).intValue());
+            String digest=(String)evidence.get("evidence_sha256");
+            var records=JsonHelper.parseJson(service.getFirmwareServiceEvidence(path,scope,digest).toJson());
+            assertEquals(2,((List<?>)records.get("records")).size());
+            assertTrue(records.toString(),records.toString().contains("null_marker"));
+            assertTrue(records.toString(),records.toString().contains("native_abi_initialized_descriptor"));
+            p.getDomainFile().save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            p=owner.openProgramFromProject(path);assertNotNull(p);
+            var check=JsonHelper.parseJson(service.propagateFirmwareTableTypes(path,true).toJson());
+            assertEquals(typed.get("evidence_sha256"),check.get("evidence_sha256"));
+            assertEquals(typed.toString(),true,check.get("complete"));
+            var readback=JsonHelper.parseJson(service.getFirmwareServiceEvidence(path,scope,digest).toJson());
+            assertEquals(records.get("records"),readback.get("records"));
+            var repeat=JsonHelper.parseJson(service.analyzeFirmwareServices(path,scope,false).toJson());
+            assertEquals(digest,repeat.get("evidence_sha256"));
+            assertEquals(false,repeat.get("changed"));
+        }finally{owner.closeProject();}
+    }
+}

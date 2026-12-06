@@ -4,6 +4,39 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Evidence-based recovery and candidate GUID relations (source candidate)
+
+- Explain uninitialized and unmapped native reads using the exact address space and block; never manufacture bytes for unbacked DSP data.
+- Add explicitly requested native compact PE32 mapping recovery for exactly matched existing firmware programs. Restore verified original bytes in place, keep block identity and annotations, invalidate stale analyzed state, and verify saved readback; reject unsupported or protected layouts.
+- Build the native compact-PE parser repair against Ghidra 12.1.3, retaining only verified sub-512-byte raw section offsets and requiring a headless parser/loader smoke before releasing the image. Existing saved programs are not silently remapped.
+- Add a bounded native recovery pass for decoded direct calls, unique existing computed-call references, typed function-pointer data and registered entry points. Preserve the direct-only API; never create a speculative call XREF.
+- Persist scoped, per-address EFI_GUID candidate matches in the native Program database. Exact program paths, source SHA-256, native file identity, address spaces and RVA identify evidence. Candidate matches are not DEPEX/PPI/Protocol producer-consumer or resolved call evidence.
+- Record constant native stores to typed function-pointer slots as a separate recovery evidence class.
+- Add native import-binding relations and typed static UEFI producer-consumer dependency observations. Verify service signature/argument evidence and native property-map digests; never assert runtime execution or resolved interface call targets.
+- Reject same-path imports with different source hashes or requested ISA/compiler; keep same-named programs in distinct folders independently owned and require an unambiguous selector.
+
+- Add bounded native FV inventory with container and section SHA-256, native FFS ancestry and explicit incomplete-corpus status. Parse phase-aware DEPEX as dispatch expressions, not runtime call edges.
+- Import one exact PE/TE candidate using its native loader, with deterministic version-scoped path, no raw fallback or overwrite, persistent provenance and saved readback. Reject mismatched digests; PE and TE imports do not automatically link project libraries across versions. A worker retains at most one immutable source-specific native inventory snapshot, cleared when its artifact stage is cancelled; current source and selected section hashes are still verified on each import. No mounted filesystem is retained.
+
+- Add phase-specific headless UEFI entry typing for verified IA32/X64 PEIM and DXE/application imports, using native resolved EDK II types and explicit calling conventions. Preserve existing protected signatures, names, comments and conflicting user types; report unresolved phases and verify saved signature evidence on reopen. Entry ABI verification does not establish service-call ABI or full interface recovery.
+
+- Add bounded native GUID recognition at existing data-reference destinations using the installed firmware-utils database and verified EFI_GUID type. Preserve conflicting data and instructions, count blocked candidates, and support deterministic saved evidence readback without inferring calls.
+
+- Support verified native IFD region inventory and primary BIOS FV traversal, retain region digests and non-executable section counts, and use native FFS names or GUIDs as display names.
+- Propagate verified entry-derived service-table pointers into previously undefined global slots using bounded native SSA, exact ABI storage and native write references; preserve existing labels and conflicting data.
+- Persist DEPEX ordering and predicate/producer candidates separately from static service dependencies; isolate firmware versions. Record conditional interface method candidates only for matching native table slots and explicit compatible signatures. Revalidate historical relations against fresh native evidence; do not assert runtime success or create speculative cross-program CALL XREFs.
+
+- Extend native entry typing to PEI and DXE core and traditional/combined MM drivers with phase-specific signatures. Use stock, bounded evidence-seeded disassembly for eligible undefined x86 function entries; reject and roll back unverified body boundaries. Keep SEC, ambiguous PEI/DXE and unsupported MM foundation entries unresolved.
+
+- Bind existing saved firmware programs to native FFS and DEPEX provenance after a complete one-to-one preflight of original FileBytes, exact source digests and DomainFile identities. Preserve existing paths, program names and annotations without importing replacements. Report missing initialized executable mappings separately from verified source identity.
+
+- Refine native DEFAULT primitive pointer placeholders in verified firmware entry signatures while preserving protected signatures. Recognize referenced known GUID data in initialized executable sections only where it does not overlap native code, defined data, function bodies or entry/flow targets.
+- Initialize installed system analyzer script bundles in the headless adapter when caller script execution is disabled; exclude user script sources and retain all existing script authorization checks.
+
+- Prove restricted IA32 PEI Services accessors with bounded native instruction dataflow, returning-pointer ABI checks, and protected-signature handling.
+- Accept complete terminating InstallPpi descriptor lists, including marker PPIs, and persist distinct typed static observations for one call. Record unresolved call/descriptor diagnostics without claiming runtime success.
+- Persist bounded referenced pointer-data runs to existing native function entries as compact program-relative evidence. Match public PCD/PI PCD archive declarations separately from adjacent pointer data, without claiming verified interface extent, target ABI, or resolved CALLs.
+
 ## Headless engine persistence and analyzer options (source candidate)
 
 - Save changed programs before headless close when requested; preserve the open handle if saving fails.
