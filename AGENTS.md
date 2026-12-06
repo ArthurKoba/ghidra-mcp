@@ -47,7 +47,7 @@ issues #576/#572/#574 and its analysis owner guide.
 - Quick compile check: `mvn clean compile -q`
 - Follow existing code style
 - Update CHANGELOG.md for user-facing changes
-- Create PRs for review (don't push directly to main)
+- For the ArthurKoba/ghidra-mcp fork, use a linked worktree, local review and required tests, then integrate and push directly to main without force when authorized. Do not open PRs for routine local integration; honor actual provider protection and required review rules. Upstream community contributions remain separate.
 - Use `python -m tools.setup bump-version --new X.Y.Z` to bump version across all maintained files atomically
 
 ## Commands
