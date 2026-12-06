@@ -594,6 +594,94 @@ public class FirmwareContainerInventoryTest {
             assertEquals(1,legacy.getFiles().length);
         }finally{owner.closeProject();}
     }
+    private static byte[] compactPeFixture() {
+        final int o=0x98,section=0x178,raw=0x1a0;
+        byte[] bytes=Arrays.copyOf(pe32Fixture(),raw+0x20);
+        var b=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(o+4,0x20).putInt(o+16,raw).putInt(o+20,raw).putInt(o+24,raw);
+        b.putInt(o+32,0x20).putInt(o+36,0x20).putInt(o+56,bytes.length).putInt(o+60,raw);
+        b.putInt(section+8,3).putInt(section+12,raw).putInt(section+16,0x20).putInt(section+20,raw);
+        b.put(raw,(byte)0xc3);
+        return bytes;
+    }
+
+    @Test public void existingCompactPeRepairPreservesIdentityAndAnalysisAnnotations() throws Exception {
+        verifyExistingCompactPeRepair(false);
+    }
+
+    @Test public void existingCompactPeRepairRejectsChangedMappingWithoutWritingBytes() throws Exception {
+        verifyExistingCompactPeRepair(true);
+    }
+
+    private void verifyExistingCompactPeRepair(boolean changedBlock) throws Exception {
+        assumeTrue("1".equals(System.getenv("FIRMWARE_COMPACT_PE_FIXTURE")));
+        initializeGhidra();
+        byte[] executable=compactPeFixture(),image=fixture(executable);
+        File file=temp.newFile("compact-existing.fv");Files.write(file.toPath(),image);
+        String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(image));
+        var snapshot=FirmwareContainerInventory.prepare(file,sha);
+        var row=((List<?>)snapshot.inventory().get("sections")).stream().map(r->(Map<?,?>)r)
+            .filter(r->"native_executable_section_candidate".equals(r.get("kind"))).findFirst().orElseThrow();
+        String section=(String)row.get("path"),sectionSha=(String)row.get("sha256");
+        var owner=new HeadlessProgramProvider();
+        assertTrue(owner.createProject(temp.getRoot().getAbsolutePath(),"existing-compact-pe"));
+        try {
+            var imported=FirmwareContainerInventory.importSection(owner,file,sha,section,sectionSha,snapshot);
+            var domain=owner.getProject().getProjectData().getFile((String)imported.get("path"));
+            String id=domain.getFileID(),path=domain.getPathname();
+            var p=owner.openProgramFromProject(path);assertNotNull(p);
+            var entry=p.getImageBase().addNoWrap(0x1a0);
+            String name=p.getName();
+            var threading=new DirectThreadingStrategy();
+            threading.executeWrite(p,"simulate the old native compact loader",()->{
+                p.getOptions(Program.PROGRAM_INFO).removeOption("Briareus Firmware Provenance v1");
+                var b=p.getMemory().getBlock(entry);assertTrue(b.isInitialized());
+                var uninitialized=p.getMemory().convertToUninitialized(b);
+                assertFalse(uninitialized.isInitialized());
+                if(changedBlock)uninitialized.setRead(false);
+                p.getSymbolTable().createLabel(entry,"retained_entry",SourceType.USER_DEFINED);
+                p.getListing().setComment(entry,ghidra.program.model.listing.CommentType.EOL,"retained annotation");
+                p.getOptions(Program.PROGRAM_INFO).setBoolean(Program.ANALYZED_OPTION_NAME,true);
+                return null;
+            });
+            domain.save(TaskMonitor.DUMMY);assertTrue(owner.closeProgram(p));
+            var plan=FirmwareExistingBinding.prepare(owner,file,sha,"/",snapshot);
+            var defaultBinding=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan);
+            assertEquals(false,defaultBinding.get("native_mapping_verified"));
+            assertEquals(false,defaultBinding.get("mapping_repaired"));
+            var requested=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,plan,true);
+            assertEquals(requested.toString(),!changedBlock,requested.get("mapping_repaired"));
+            assertEquals(!changedBlock,requested.get("native_mapping_verified"));
+            assertEquals(id,requested.get("domain_file_id"));
+            assertEquals(false,requested.get("provenance_changed"));
+            if(changedBlock)assertNotNull(requested.get("mapping_repair_reason"));
+            var reopened=owner.openProgramFromProject(path);assertNotNull(reopened);
+            assertEquals(name,reopened.getName());
+            assertEquals(sectionSha,reopened.getExecutableSHA256());
+            assertEquals(id,reopened.getDomainFile().getFileID());
+            assertEquals("retained annotation",reopened.getListing().getComment(ghidra.program.model.listing.CommentType.EOL,entry));
+            assertTrue(Arrays.stream(reopened.getSymbolTable().getSymbols(entry)).anyMatch(v->"retained_entry".equals(v.getName())));
+            var block=reopened.getMemory().getBlock(entry);
+            assertEquals(!changedBlock,block.isInitialized());
+            assertEquals(changedBlock,ghidra.program.util.GhidraProgramUtilities.isAnalyzed(reopened));
+            if(!changedBlock) {
+                byte[] mapped=new byte[0x20];assertEquals(mapped.length,block.getBytes(entry,mapped));
+                assertArrayEquals(Arrays.copyOfRange(executable,0x1a0,0x1c0),mapped);
+                var service=new AnalysisService(owner,threading,null);
+                assertEquals(true,JsonHelper.parseJson(service.runAnalysis(reopened.getName()).toJson()).get("success"));
+                assertNotNull(reopened.getListing().getInstructionAt(entry));
+                assertNotNull(reopened.getFunctionManager().getFunctionAt(entry));
+                domain.save(TaskMonitor.DUMMY);
+            }
+            assertTrue(owner.closeProgram(reopened));
+            var again=FirmwareExistingBinding.prepare(owner,file,sha,"/",snapshot);
+            var reused=FirmwareExistingBinding.bind(owner,file,sha,section,sectionSha,path,id,again,true);
+            assertEquals(false,reused.get("mapping_repaired"));
+            assertEquals(false,reused.get("provenance_changed"));
+            assertEquals(!changedBlock,reused.get("native_mapping_verified"));
+        }finally{owner.closeProject();}
+    }
+
     /** Synthetic IA32 PEIM with a stock PI accessor and a two-entry
      * terminating InstallPpi descriptor list, including a marker. */
     @Test public void nativePeiAccessorAndDescriptorListSurviveSavedReadback() throws Exception {

@@ -237,7 +237,7 @@ public class HeadlessManagementService {
     }
 
     @McpTool(path = "/bind_firmware_existing_section", method = "POST",
-            description = "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis.",
+            description = "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis. Optional repair_compact_pe_mappings restores only a verified compact PE32 uninitialized block and invalidates the analyzed flag.",
             category = "headless")
     public Response bindFirmwareExistingSection(
             @Param(value = "file_path", source = ParamSource.BODY) String filePath,
@@ -245,12 +245,13 @@ public class HeadlessManagementService {
             @Param(value = "section_path", source = ParamSource.BODY) String section,
             @Param(value = "section_sha256", source = ParamSource.BODY) String sectionSha,
             @Param(value = "program_path", source = ParamSource.BODY) String path,
-            @Param(value = "domain_file_id", source = ParamSource.BODY) String fileId) {
+            @Param(value = "domain_file_id", source = ParamSource.BODY) String fileId,
+            @Param(value = "repair_compact_pe_mappings", source = ParamSource.BODY, defaultValue = "false") boolean repairCompactPeMappings) {
         if(filePath==null || filePath.isBlank() || SecurityConfig.getInstance().getFileRoot()==null ||
             SecurityConfig.getInstance().getFileRoot().isBlank())return Response.err("Configured file root and staged path required");
         File file=resolveWithinRootOrLog(filePath,"/bind_firmware_existing_section");
         if(file==null)return Response.err(FILE_ROOT_DENY);
-        try {return Response.ok(FirmwareExistingBinding.bind(programProvider,file,sha,section,sectionSha,path,fileId,preparedExisting));}
+        try {return Response.ok(FirmwareExistingBinding.bind(programProvider,file,sha,section,sectionSha,path,fileId,preparedExisting,repairCompactPeMappings));}
         catch(Exception e){return Response.err("Existing firmware provenance binding failed: "+e.getMessage());}
     }
 

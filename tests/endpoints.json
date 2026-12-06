@@ -438,9 +438,10 @@
         "section_path",
         "section_sha256",
         "program_path",
-        "domain_file_id"
+        "domain_file_id",
+        "repair_compact_pe_mappings"
       ],
-      "description": "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis."
+      "description": "Bind one exactly matched existing saved program to verified native firmware provenance without importing or replacing analysis. Optional repair_compact_pe_mappings restores only a verified compact PE32 uninitialized block and invalidates the analyzed flag."
     },
     {
       "path": "/bulk_fuzzy_match",

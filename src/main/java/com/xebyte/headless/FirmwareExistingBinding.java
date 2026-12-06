@@ -21,7 +21,8 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 /** Adopt existing saved analysis only by a complete, unambiguous original-byte match.
- * No imports, moves, renames, analysis, or changes outside Program Info provenance.
+ * No imports, moves, renames or analysis. Default binding only changes provenance;
+ * explicit compact PE recovery can restore a verified previously uninitialized block.
  */
 final class FirmwareExistingBinding {
     private static final String KEY = "Briareus Firmware Provenance v1";
@@ -85,6 +86,10 @@ final class FirmwareExistingBinding {
     }
 
     private static void verify(Program p,DomainFile f,Map<?,?> row,Match m,TaskMonitor monitor) throws Exception {
+        verify(p,f,row,m,m.executableMapping(),monitor);
+    }
+
+    private static void verify(Program p,DomainFile f,Map<?,?> row,Match m,boolean expectedMapping,TaskMonitor monitor) throws Exception {
         if(!m.path().equals(f.getPathname()) || !m.fileId().equals(f.getFileID()) ||
                 !m.language().equals(p.getLanguageID().toString()) ||
                 !m.sha().equalsIgnoreCase(p.getExecutableSHA256()) ||
@@ -93,7 +98,7 @@ final class FirmwareExistingBinding {
         String format="ghidra.app.util.opinion.PeLoader".equals(loader(row))?PeLoader.PE_NAME:"Terse Executable (TE)";
         if(!format.equals(p.getExecutableFormat()))
             throw new IllegalArgumentException("Existing native executable format differs: "+m.path());
-        if(executableMapping(p)!=m.executableMapping())
+        if(executableMapping(p)!=expectedMapping)
             throw new IllegalArgumentException("Existing native executable mapping changed after preflight: "+m.path());
     }
 
@@ -181,6 +186,11 @@ final class FirmwareExistingBinding {
 
     static Map<String,Object> bind(HeadlessProgramProvider owner,File file,String sha,String section,String sectionSha,
             String path,String fileId,Plan plan) throws Exception {
+        return bind(owner,file,sha,section,sectionSha,path,fileId,plan,false);
+    }
+
+    static Map<String,Object> bind(HeadlessProgramProvider owner,File file,String sha,String section,String sectionSha,
+            String path,String fileId,Plan plan,boolean repairCompactPeMappings) throws Exception {
         if(plan==null || plan.project!=owner.getProject() || owner.getAllOpenPrograms().length!=0)
             throw new IllegalArgumentException("Matching existing firmware preflight and no open handles required");
         Match m=plan.matches.get(section);
@@ -195,6 +205,8 @@ final class FirmwareExistingBinding {
             var row=section(plan.snapshot,m);
             String expected=provenance(plan.snapshot,row,m);
             boolean changed;
+            FirmwareCompactPeRepair.Repair repair=null;
+            String repairReason=null;
             Object consumer=new Object();
             var object=f.getDomainObject(consumer,false,false,monitor);
             try {
@@ -203,11 +215,16 @@ final class FirmwareExistingBinding {
                 verify(p,f,row,m,monitor);
                 checkExisting(p,expected);
                 changed=p.getOptions(Program.PROGRAM_INFO).getString(KEY,null)==null;
-                if(changed) {
-                    int tx=p.startTransaction("Bind verified existing firmware provenance");
+                if(repairCompactPeMappings && !m.executableMapping()) {
+                    try {repair=FirmwareCompactPeRepair.prepare(p,m.size(),m.sha(),monitor);}
+                    catch(IllegalArgumentException ineligible) {repairReason=ineligible.getMessage();}
+                }
+                if(changed || repair!=null) {
+                    int tx=p.startTransaction("Bind verified existing firmware provenance and requested mapping recovery");
                     boolean committed=false;
                     try {
-                        p.getOptions(Program.PROGRAM_INFO).setString(KEY,expected);
+                        if(changed)p.getOptions(Program.PROGRAM_INFO).setString(KEY,expected);
+                        if(repair!=null)repair.apply(p,monitor);
                         FirmwareContainerInventory.verifySnapshot(plan.snapshot,file,sha,monitor);
                         committed=true;
                     } finally {p.endTransaction(tx,committed);}
@@ -218,13 +235,16 @@ final class FirmwareExistingBinding {
             var reopened=f.getReadOnlyDomainObject(reader,DomainFile.DEFAULT_VERSION,monitor);
             try {
                 if(!(reopened instanceof Program p))throw new IllegalStateException("Saved native program unavailable");
-                verify(p,f,row,m,monitor);
+                boolean mapped=m.executableMapping() || repair!=null;
+                verify(p,f,row,m,mapped,monitor);
+                if(repair!=null)repair.verify(p);
                 if(!expected.equals(p.getOptions(Program.PROGRAM_INFO).getString(KEY,null)))
                     throw new IllegalStateException("Saved existing provenance readback differs");
                 return JsonHelper.mapOf("success",true,"verified",true,"corpus_complete",false,"reused",true,
                     "existing_binding",true,"provenance_changed",changed,"native_inventory_reused",true,
                     "path",path,"domain_file_id",fileId,"source_sha256",sectionSha,"language",m.language(),
-                    "native_mapping_verified",m.executableMapping(),
+                    "native_mapping_verified",mapped,"mapping_repaired",repair!=null,
+                    "mapping_repair_reason",repairReason,
                     "module_name",p.getName(),"mapped_base",p.getImageBase().toString());
             } finally {if(reopened!=null)reopened.release(reader);}
         } finally {monitor.finished();}
