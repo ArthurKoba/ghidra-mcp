@@ -1,0 +1,61 @@
+--- a/ghidra/app/util/bin/format/pe/SectionHeader.java
++++ b/ghidra/app/util/bin/format/pe/SectionHeader.java
+@@ -230,6 +230,7 @@
+ 	private int virtualAddress;
+ 	private int sizeOfRawData;
+ 	private int pointerToRawData;
++	private int verifiedCompactRawPointer;
+ 	private int pointerToRelocations;
+ 	private int pointerToLinenumbers;
+ 	private short numberOfRelocations;
+@@ -423,10 +424,33 @@
+ 	 * @return the file offset where the data for the section begins
+ 	 */
+ 	public int getPointerToRawData() {
+-		if (pointerToRawData < 0x200) {
++		if (pointerToRawData < 0x200 &&
++			(pointerToRawData <= 0 || pointerToRawData != verifiedCompactRawPointer)) {
+ 			return 0;
+ 		}
+ 		return pointerToRawData;
++	}
++
++
++	// Low-alignment images use identical file and virtual section offsets.
++	// Keep the legacy rejection for low offsets unless the complete PE header,
++	// alignment, file bounds and virtual image bounds prove a compact layout.
++	void verifyCompactRawPointer(OptionalHeader header, long sectionTableEnd, long fileLength) {
++		verifiedCompactRawPointer = 0;
++		int alignment = header.getFileAlignment();
++		long start = pointerToRawData;
++		long headerSize = header.getSizeOfHeaders();
++		if (start <= 0 || start >= 0x200 || alignment <= 0 || alignment >= 0x200 ||
++			(alignment & (alignment - 1)) != 0 || alignment != header.getSectionAlignment() ||
++			start != virtualAddress || start % alignment != 0 || sizeOfRawData <= 0 ||
++			sizeOfRawData % alignment != 0 || virtualSize <= 0 ||
++			(characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0 ||
++			sectionTableEnd <= 0 || headerSize < sectionTableEnd || start < headerSize ||
++			start + sizeOfRawData > fileLength ||
++			start + Math.max(sizeOfRawData, virtualSize) > header.getSizeOfImage()) {
++			return;
++		}
++		verifiedCompactRawPointer = pointerToRawData;
+ 	}
+ 
+ 	/**
+--- a/ghidra/app/util/bin/format/pe/FileHeader.java
++++ b/ghidra/app/util/bin/format/pe/FileHeader.java
+@@ -345,10 +345,13 @@
+ 		else {
+ 			long stringTableOffset = symbolsProcessed ? getStringTableOffset() : -1;
+ 			sectionHeaders = new SectionHeader[numberOfSections];
++			long sectionTableEnd = (long) tmpIndex +
++				(long) numberOfSections * SectionHeader.IMAGE_SIZEOF_SECTION_HEADER;
+ 			for (int i = 0; i < numberOfSections; ++i) {
+ 				SectionHeader section =
+ 					SectionHeader.readSectionHeader(reader, tmpIndex, stringTableOffset);
+ 				sectionHeaders[i] = section;
++				section.verifyCompactRawPointer(optHeader, sectionTableEnd, reader.length());
+ 
+ 				int pointerToRawData = section.getPointerToRawData();
+ 				int sizeOfRawData = section.getSizeOfRawData();

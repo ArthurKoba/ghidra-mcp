@@ -89,6 +89,15 @@ RUN set -eux; \
     test -x "${ROOT}/Ghidra/Features/Decompiler/os/linux_x86_64/decompile"; \
     sha256sum "${ROOT}/Ghidra/Features/Decompiler/os/linux_x86_64/decompile"
 
+# Preserve file-backed sections of valid compact PE images in the native parser.
+# Compile against the exact released Ghidra classes before installing Maven jars.
+COPY docker/patch-compact-pe.sh /tmp/patch-compact-pe.sh
+RUN set -eux; \
+    /bin/sh /tmp/patch-compact-pe.sh /opt/ghidra \
+      /tmp/ghidra-native-patches/java-compact-pe-raw-offset.patch /tmp/Base-compact-pe.jar; \
+    mv /tmp/Base-compact-pe.jar /opt/ghidra/Ghidra/Features/Base/lib/Base.jar; \
+    rm /tmp/patch-compact-pe.sh
+
 # Set Ghidra environment
 ENV GHIDRA_HOME=/opt/ghidra
 ENV PATH="${GHIDRA_HOME}:${PATH}"
@@ -180,6 +189,7 @@ RUN mkdir -p /app /data /projects /artifacts/inbox /artifacts/exports /artifacts
 COPY --from=builder /build/target/GhidraMCP-*.jar /app/GhidraMCP.jar
 COPY ghidra_scripts /app/ghidra_scripts
 COPY docker/FirmwareUtilsSmoke.java /app/firmware-smoke/FirmwareUtilsSmoke.java
+COPY docker/CompactPeSmoke.java /app/firmware-smoke/CompactPeSmoke.java
 COPY docker/sunplus-smoke.sh /app/sunplus-smoke.sh
 COPY tests/fixtures/sunplus_sphe_audio_dsp/srvdsp.bin /app/test-fixtures/srvdsp.bin
 
@@ -206,10 +216,12 @@ RUN set -eux; \
       -import "$SMOKE/fixture.bin" -loader BinaryLoader \
       -processor x86:LE:64:default -cspec gcc -noanalysis \
       -scriptPath /app/firmware-smoke -postScript FirmwareUtilsSmoke.java \
+      -postScript CompactPeSmoke.java \
       -deleteProject > "$SMOKE/smoke.log" 2>&1 || { cat "$SMOKE/smoke.log"; exit 1; }; \
     cat "$SMOKE/smoke.log"; \
     if grep -Eq 'REPORT SCRIPT ERROR|ERROR Abort' "$SMOKE/smoke.log"; then exit 1; fi; \
-    grep -Fq 'FirmwareUtilsSmoke.java> FIRMWARE_UTILS_SMOKE_PASS' "$SMOKE/smoke.log"
+    grep -Fq 'FirmwareUtilsSmoke.java> FIRMWARE_UTILS_SMOKE_PASS' "$SMOKE/smoke.log"; \
+    grep -Fq 'CompactPeSmoke.java> COMPACT_PE_SMOKE_PASS' "$SMOKE/smoke.log"
 
 # Require both real script PASS markers under the same runtime UID.
 RUN /bin/sh /app/sunplus-smoke.sh

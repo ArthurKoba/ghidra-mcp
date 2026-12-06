@@ -6,6 +6,7 @@ Complete version history for the Ghidra MCP Server project.
 
 ## Evidence-based recovery and candidate GUID relations (source candidate)
 
+- Build the native compact-PE parser repair against Ghidra 12.1.3, retaining only verified sub-512-byte raw section offsets and requiring a headless parser/loader smoke before releasing the image. Existing saved programs are not silently remapped.
 - Add a bounded native recovery pass for decoded direct calls, unique existing computed-call references, typed function-pointer data and registered entry points. Preserve the direct-only API; never create a speculative call XREF.
 - Persist scoped, per-address EFI_GUID candidate matches in the native Program database. Exact program paths, source SHA-256, native file identity, address spaces and RVA identify evidence. Candidate matches are not DEPEX/PPI/Protocol producer-consumer or resolved call evidence.
 - Record constant native stores to typed function-pointer slots as a separate recovery evidence class.
