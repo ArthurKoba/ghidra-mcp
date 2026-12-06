@@ -340,6 +340,132 @@ public class AnalysisService {
         return match;
     }
 
+    @McpTool(path="/get_external_library_bindings", category="analysis",
+            description="List native external library associations in an exact open program.")
+    public Response getExternalLibraryBindings(@Param(value="program") String path) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeRead(() -> ExternalLinkOperations.bindings(p)));
+        } catch(Exception e) { return Response.err("External bindings: "+e.getMessage()); }
+    }
+
+    @McpTool(path="/set_external_library_binding", method="POST", category="analysis",
+            description="Set or clear a native library association to an exact open project program. Expected path protects existing associations; empty means unbound. Does not infer calls.")
+    public Response setExternalLibraryBinding(
+            @Param(value="program") String path,
+            @Param(value="target_program") String targetPath,
+            @Param(value="library",source=ParamSource.BODY) String library,
+            @Param(value="expected_path",source=ParamSource.BODY,defaultValue="",description="Current association path; omit to require unbound") String expectedPath,
+            @Param(value="clear",source=ParamSource.BODY,defaultValue="false") boolean clear) {
+        try {
+            var p=exactOpenProgram(path);
+            var target=exactOpenProgram(targetPath);
+            return Response.ok(threadingStrategy.executeWrite(p,"Set external library association",
+                () -> ExternalLinkOperations.bind(p,target,library,expectedPath,clear)));
+        } catch(Exception e) { return Response.err("External binding: "+e.getMessage()); }
+    }
+
+    @McpTool(path="/add_external_reference", method="POST",category="analysis",
+            description="Add an explicit user-defined native external DATA or COMPUTED_CALL reference to an exact address in an associated project program. Refuses replacement of existing operand references. Not runtime proof.")
+    public Response addExternalReference(
+            @Param(value="program") String path,
+            @Param(value="target_program") String targetPath,
+            @Param(value="library",source=ParamSource.BODY) String library,
+            @Param(value="from_address",source=ParamSource.BODY,paramType="address") String from,
+            @Param(value="target_address",source=ParamSource.BODY,paramType="address") String to,
+            @Param(value="operand_index",source=ParamSource.BODY,defaultValue="-1") int operand,
+            @Param(value="ref_type",source=ParamSource.BODY,defaultValue="DATA") String type) {
+        try {
+            var p=exactOpenProgram(path);
+            var target=exactOpenProgram(targetPath);
+            return Response.ok(threadingStrategy.executeWrite(p,"Add explicit external reference",
+                () -> ExternalLinkOperations.add(p,target,library,from,to,operand,type)));
+        } catch(Exception e) { return Response.err("External reference: "+e.getMessage()); }
+    }
+
+    @McpTool(path="/get_external_references",category="analysis",
+            description="Read native external references at an exact source address, including library association, external-space address and target address.")
+    public Response getExternalReferences(@Param(value="program") String path,
+            @Param(value="from_address",paramType="address") String from) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeRead(() -> ExternalLinkOperations.read(p,from)));
+        } catch(Exception e) { return Response.err("External references: "+e.getMessage()); }
+    }
+
+    @McpTool(path="/remove_external_reference",method="POST",category="analysis",
+            description="Remove one exact USER_DEFINED external reference by source, external-space address and operand. Does not remove imported references or library symbols.")
+    public Response removeExternalReference(@Param(value="program") String path,
+            @Param(value="from_address",source=ParamSource.BODY,paramType="address") String from,
+            @Param(value="external_address",source=ParamSource.BODY,paramType="address") String external,
+            @Param(value="operand_index",source=ParamSource.BODY) int operand) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeWrite(p,"Remove explicit external reference",
+                () -> ExternalLinkOperations.remove(p,from,external,operand)));
+        } catch(Exception e) { return Response.err("External reference removal: "+e.getMessage()); }
+    }
+
+    @McpTool(path="/get_semantic_relations",category="analysis",
+        description="Read manually authored semantic relations in a native project program. Separate from automatic evidence.")
+    public Response getSemanticRelations(@Param(value="program") String path,
+        @Param(value="target_path") String targetPath) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeRead(() -> SemanticRelationOperations.read(p,targetPath)));
+        } catch(Exception e) {return Response.err("Semantic relations: "+e.getMessage());}
+    }
+
+    @McpTool(path="/set_semantic_relation",method="POST",category="analysis",
+        description="Create or update one manual semantic annotation between exact open programs. Use current relation digest for edits; omit for creation. Never creates CALL references.")
+    public Response setSemanticRelation(@Param(value="program") String path,
+        @Param(value="target_program") String targetPath,
+        @Param(value="relation_id",source=ParamSource.BODY) String id,
+        @Param(value="expected_sha256",source=ParamSource.BODY,defaultValue="") String expected,
+        @Param(value="from_address",source=ParamSource.BODY,paramType="address") String from,
+        @Param(value="target_address",source=ParamSource.BODY,paramType="address") String to,
+        @Param(value="relation",source=ParamSource.BODY) String relation,
+        @Param(value="note",source=ParamSource.BODY,defaultValue="") String note) {
+        try {
+            var p=exactOpenProgram(path);
+            var target=exactOpenProgram(targetPath);
+            return Response.ok(threadingStrategy.executeWrite(p,"Set manual semantic relation",
+                () -> SemanticRelationOperations.set(p,target,id,expected,from,to,relation,note)));
+        } catch(Exception e) {return Response.err("Semantic relation: "+e.getMessage());}
+    }
+
+    @McpTool(path="/remove_semantic_relation",method="POST",category="analysis",
+        description="Remove one manually authored semantic relation by exact ID and current digest.")
+    public Response removeSemanticRelation(@Param(value="program") String path,
+        @Param(value="target_path",source=ParamSource.BODY) String targetPath,
+        @Param(value="relation_id",source=ParamSource.BODY) String id,
+        @Param(value="expected_sha256",source=ParamSource.BODY) String expected) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeWrite(p,"Remove manual semantic relation",
+                () -> SemanticRelationOperations.remove(p,targetPath,id,expected)));
+        } catch(Exception e) {return Response.err("Semantic relation removal: "+e.getMessage());}
+    }
+
+    @McpTool(path="/remove_firmware_relation",method="POST",category="analysis",
+        description="Remove one saved automatic relation observation by pair digest and zero-based row and edge indices from the read result. Reanalysis may rediscover it; underlying native evidence is unchanged.")
+    public Response removeFirmwareRelation(@Param(value="program") String path,
+        @Param(value="target_path",source=ParamSource.BODY) String targetPath,
+        @Param(value="scope_sha256",source=ParamSource.BODY) String scope,
+        @Param(value="expected_sha256",source=ParamSource.BODY) String expected,
+        @Param(value="row_index",source=ParamSource.BODY) int rowIndex,
+        @Param(value="relation_index",source=ParamSource.BODY) int index,
+        @Param(value="services",source=ParamSource.BODY,defaultValue="false") boolean services) {
+        try {
+            var p=exactOpenProgram(path);
+            return Response.ok(threadingStrategy.executeWrite(p,"Remove saved observation",() -> {
+                if(AutoAnalysisManager.getAnalysisManager(p).isAnalyzing())
+                    throw new IllegalArgumentException("Open idle program required");
+                return FirmwareGuidRelations.removeRelation(p,targetPath,scope,services,expected,rowIndex,index);
+            }));
+        } catch(Exception e) {return Response.err("Relation removal: "+e.getMessage());}
+    }
+
     @McpTool(path = "/apply_firmware_uefi_types", method = "POST",
             description = "Apply or read back phase-specific native UEFI entry types from verified FFS provenance. Preserves existing signatures and instructions; unresolved phases are explicit.",
             category = "analysis")

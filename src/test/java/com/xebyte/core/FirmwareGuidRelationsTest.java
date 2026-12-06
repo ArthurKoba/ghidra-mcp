@@ -81,8 +81,22 @@ public class FirmwareGuidRelationsTest {
             assertEquals(false, reopened.get("target_currently_verified"));
             assertEquals(0, FirmwareGuidRelations.read(source, "/b.efi", "d".repeat(64)).get("relation_count"));
             assertEquals(0, source.getReferenceManager().getReferencesFrom(source.getAddressFactory().getAddress("0x1000")).length);
+            assertThrows(IllegalArgumentException.class,()->FirmwareGuidRelations.removeRelation(
+                source,"/b.efi",SCOPE,false,"wrong",0,0));
+            var tx=new com.xebyte.headless.DirectThreadingStrategy();
+            var removed=tx.executeWrite(source,"remove one candidate",()->FirmwareGuidRelations.removeRelation(
+                source,"/b.efi",SCOPE,false,digest,0,0));
+            assertEquals(true,removed.get("automatic_recomputation_may_restore"));
+            assertEquals(0,FirmwareGuidRelations.read(source,"/b.efi",SCOPE).get("relation_count"));
+            project.save(source);
         } finally {
             project.close();
         }
+        project=GhidraProject.openProject(root,"guid-fixture");
+        try {
+            Program source=project.openProgram("/","a.efi",false);
+            assertEquals(0,FirmwareGuidRelations.read(source,"/b.efi",SCOPE).get("relation_count"));
+            assertEquals(1,((java.util.List<?>)FirmwareGuidRelations.collect(source,SCOPE).get("observations")).size());
+        } finally {project.close();}
     }
 }

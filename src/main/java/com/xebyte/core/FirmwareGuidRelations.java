@@ -489,5 +489,41 @@ final class FirmwareGuidRelations {
             "saved_sha256",saved.digest(),"current_sha256",fresh.get("relation_sha256"),"resolved_calls",0);
     }
 
+    /**
+     * Remove one saved observation, not its underlying native evidence.
+     * The pair digest and row/index select exactly the reviewed record.
+     * A later automatic recomputation may rediscover it.
+     */
+    static Map<String,Object> removeRelation(Program source,String targetPath,String scope,
+            boolean services,String expectedDigest,int rowIndex,int index) throws Exception {
+        String name=mapName(scope,targetPath,services);
+        Graph previous=existing(source,name);
+        if (!previous.digest().equals(expectedDigest))
+            throw new IllegalArgumentException("Saved relation digest changed; read the pair again");
+        if(rowIndex<0 || rowIndex>=previous.rows().size())
+            throw new IllegalArgumentException("Saved relation row index out of range");
+        var entry=new ArrayList<>(previous.rows().entrySet()).get(rowIndex);
+        Address address=entry.getKey();
+        String row=entry.getValue();
+        var record=JsonHelper.parseJson(row);
+        if(!(record.get("relations") instanceof List<?> edges) || index<0 || index>=edges.size())
+            throw new IllegalArgumentException("Saved relation index out of range");
+        if (!identity(source).equals(record.get("source_identity")))
+            throw new IllegalArgumentException("Saved source identity changed");
+        var remaining=new ArrayList<>(edges);
+        Object removed=remaining.remove(index);
+        var rows=new TreeMap<>(previous.rows());
+        if(remaining.isEmpty())rows.remove(address);
+        else {
+            record.put("relations",remaining);
+            rows.put(address,JsonHelper.toJson(record));
+        }
+        Graph next=graph(rows);
+        persist(source,name,next,false);
+        return JsonHelper.mapOf("success",true,"removed",removed,"relation_sha256",next.digest(),
+            "previous_sha256",previous.digest(),"automatic_recomputation_may_restore",true,
+            "current_native_state_verified",false);
+    }
+
     private FirmwareGuidRelations() {}
 }

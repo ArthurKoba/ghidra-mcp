@@ -6,6 +6,9 @@ Complete version history for the Ghidra MCP Server project.
 
 ## Evidence-based recovery and candidate GUID relations (source candidate)
 
+- Add digest-checked creation, editing and removal of manual semantic annotations in the native program database, and targeted removal of saved automatic relation observations without altering their underlying evidence.
+- Expose explicit native external library associations and external reference creation, readback and removal through MCP, preserving existing operand references and marking user-supplied links separately from automatic evidence. Report unknown native analysis state without a fabricated analyzed flag.
+
 - Preserve typed interface methods constructed by concrete native pointer stores in the publication basic block; reject clobbered, partial or ABI-incompatible tables and retain the write witness in cross-program candidates. Include typed HandleProtocol/OpenProtocol output uses. No runtime CALL XREF claim.
 - Explain uninitialized and unmapped native reads using the exact address space and block; never manufacture bytes for unbacked DSP data.
 - Add explicitly requested native compact PE32 mapping recovery for exactly matched existing firmware programs. Restore verified original bytes in place, keep block identity and annotations, invalidate stale analyzed state, and verify saved readback; reject unsupported or protected layouts.

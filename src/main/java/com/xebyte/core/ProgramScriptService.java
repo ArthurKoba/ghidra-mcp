@@ -2579,22 +2579,31 @@ public class ProgramScriptService {
             if (programName != null && !programName.isEmpty() && !programMatches(prog, programName)) {
                 continue;
             }
-            boolean analyzing = false;
-            boolean analyzed = false;
-            boolean shouldAskToAnalyze = false;
+            Boolean analyzing = null;
+            Boolean analyzed = null;
+            Boolean shouldAskToAnalyze = null;
+            String state = "unknown";
+            String diagnostic = null;
             try {
                 AutoAnalysisManager mgr = AutoAnalysisManager.getAnalysisManager(prog);
                 analyzing = mgr.isAnalyzing();
                 analyzed = ghidra.program.util.GhidraProgramUtilities.isAnalyzed(prog);
                 shouldAskToAnalyze = ghidra.program.util.GhidraProgramUtilities.shouldAskToAnalyze(prog);
+                state = analyzing ? "running" : analyzed ? "native_analyzed" : "not_marked_analyzed";
             } catch (Exception e) {
-                // May not have an analysis manager in headless mode
+                analyzing = null;
+                analyzed = null;
+                shouldAskToAnalyze = null;
+                diagnostic = "Native analysis status unavailable: " + e.getClass().getSimpleName();
             }
             results.add(JsonHelper.mapOf(
                 "name", prog.getName(),
                 "analyzing", analyzing,
                 "analyzed", analyzed,
                 "should_ask_to_analyze", shouldAskToAnalyze,
+                "analysis_state", state,
+                "diagnostic", diagnostic,
+                "semantic_complete", false,
                 "function_count", prog.getFunctionManager().getFunctionCount()
             ));
         }

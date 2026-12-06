@@ -120,6 +120,24 @@ public class ProgramScriptServiceValidationTest extends TestCase {
         verify(provider).closeProgram(program);
     }
 
+    public void testAnalysisStatusDoesNotInventFlagsOnNativeFailure() {
+        Program program = mock(Program.class);
+        ProgramProvider provider = closeFixture(program, false, true);
+        when(program.getFunctionManager()).thenReturn(mock(FunctionManager.class));
+        ProgramScriptService svc = new ProgramScriptService(provider, new NoopThreadingStrategy());
+        try (MockedStatic<AutoAnalysisManager> managers = mockStatic(AutoAnalysisManager.class)) {
+            managers.when(() -> AutoAnalysisManager.getAnalysisManager(program))
+                .thenThrow(new IllegalStateException("fixture unavailable"));
+            Response result=svc.analysisStatus("fixture.bin");
+            assertTrue(result instanceof Response.Ok);
+            String json=result.toJson();
+            assertTrue(json,json.contains("\"analysis_state\":\"unknown\""));
+            assertTrue(json,json.contains("Native analysis status unavailable"));
+            assertFalse(json,json.contains("\"analyzed\":false"));
+            assertFalse(json,json.contains("\"analyzing\":false"));
+        }
+    }
+
     public void testSwitchProgramRequiresName() {
         Response r = scripts.switchProgram("");
         assertTrue(r instanceof Response.Err);
